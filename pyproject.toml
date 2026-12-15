@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kartbot"
+version = "0.1.0"
+description = "Kart racing simulator with rule-based and gradient-free learned drivers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+real = [
+    "mss",
+    "pynput",
+    "pydirectinput; sys_platform == 'win32'",
+]
+
+[tool.setuptools.packages.find]
+include = ["kartbot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
