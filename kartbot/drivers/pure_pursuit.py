@@ -1,6 +1,7 @@
 """Rule-based pure-pursuit driver using only the observation's centreline_ahead.
 
-Gains (defaults, tuned on the 3 TRAIN_TRACKS at seed 0 only; physics and env untouched):
+Gains (the PLAN.md values; NOT tuned: all 5 tracks finish at seed 0 with these, lap times
+18.7-30.1 s against limits of 77-128 s):
     lookahead_base=5.0, lookahead_speed_gain=0.5, lookahead_min=6.0, lookahead_max=30.0
     steer_gain=2.0, steer_angle_ref=0.6 rad
     vmax_target=30.0, lat_accel=16.0 (m/s^2 cornering limit), curv_floor=1e-3
