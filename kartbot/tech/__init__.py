@@ -7,12 +7,15 @@ physics in kartbot.physics is untouched; this package is used only when explicit
 from kartbot.tech.keys import (
                                NEUTRAL,
                                KeyAction,
+                               KeyDriver,
                                KeyState,
                                LegacyKeyAdapter,
                                Rollover,
+                               SigmaDelta,
                                rollover_step,
                                steer_of,
 )
+from kartbot.tech.observation import TechObservation
 from kartbot.tech.params import DEFAULT_TECH_PARAMS, TechParams
 from kartbot.tech.physics import (
                                CLS_FULL,
@@ -37,10 +40,13 @@ __all__ = [
                                "NEUTRAL",
                                "SLIDE",
                                "KeyAction",
+                               "KeyDriver",
                                "KeyState",
                                "LegacyKeyAdapter",
                                "Rollover",
+                               "SigmaDelta",
                                "TechEvent",
+                               "TechObservation",
                                "TechParams",
                                "TechState",
                                "rollover_step",

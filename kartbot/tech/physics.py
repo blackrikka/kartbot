@@ -23,9 +23,10 @@ v_esc = v + dv_esc. Taken literally, a drag tap (which adds speed) would end the
 Here the escape reference is v - dv_esc and the slide ends when v <= reference, i.e. the kart
 has lost dv_esc of speed since the last release or tap.
 
-Events are TechEvent(kind, t, data). Kinds: drift_start (data.kind = fresh|cut|newcut|resume),
-swallowed, drift_end (cls, duration, beta_max, gauge), regrip, drag_tap, ib_fire (key, link),
-boost_use, start_boost, spin.
+Events are TechEvent(kind, t, data), t in s since reset. Kinds: drift_start (data.kind =
+fresh|cut|newcut|resume; data.tan = momentum carried in), swallowed, drift_end (cls, duration,
+beta_max, gauge), regrip (cause), drag_tap (kkeul), ib_fire (key, link), boost_use,
+start_boost, spin, spin_end (duration, reason).
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ CLS_SHORT = "short"
 CLS_OPTIMISED = "optimised"
 CLS_FULL = "full"
 
-_NEVER = 1e9
+NEVER = 1e9
 
 
 @dataclass(frozen=True)
@@ -65,13 +66,13 @@ class TechState:
     speed: float = 0.0
     motion_heading: float = 0.0
     t: float = 0.0                 # s since reset
-    race_t: float = _NEVER        # s since GO (negative during the countdown); default: long after GO
+    race_t: float = NEVER        # s since GO (negative during the countdown); default: long after GO
     start_used: bool = False
     mode: str = GRIP
     drift_side: int = 0           # +1 left, -1 right; side of the current or last drift
     shift_t: float = 0.0          # s Shift held in the current drift hold
     t_drift: float = 0.0          # s since the current drift (per drift) began
-    t_since_start: float = _NEVER # s since the previous drift start (for swallowing)
+    t_since_start: float = NEVER # s since the previous drift start (for swallowing)
     beta_max: float = 0.0         # rad, max |slip| since the current drift began
     drift_gauge: float = 0.0      # gauge gained during the current Shift hold
     v_esc: float = 0.0            # m/s, SLIDE escape reference
@@ -86,6 +87,7 @@ class TechState:
     regrip_t: float = 0.0         # s remaining of the regrip speed-loss window
     entry_t: float = 0.0          # s remaining of the entry kick
     spin: bool = False
+    spin_t: float = 0.0           # s since the current spin began
     arrow_order: tuple[str, ...] = ()
     steer_dir: int = 0
     prev_keys: KeyState = NEUTRAL
@@ -94,13 +96,23 @@ class TechState:
     def pos(self) -> np.ndarray:
         return np.array([self.x, self.y], dtype=float)
 
+    # Legacy names read by KartEnv._observe: the gauge is the drift charge, and a booster or
+    # start boost counts as boost_timer.
+    @property
+    def drift_charge(self) -> float:
+        return self.gauge
+
+    @property
+    def boost_timer(self) -> float:
+        return self.boost_t
+
     @property
     def beta(self) -> float:
         """Signed slip angle, heading minus velocity direction; positive = left."""
         return wrap_angle(self.heading - self.motion_heading)
 
     @classmethod
-    def from_kart(cls, st: KartState, race_t: float = _NEVER) -> TechState:
+    def from_kart(cls, st: KartState, race_t: float = NEVER) -> TechState:
         return cls(x=st.x, y=st.y, heading=st.heading, speed=st.speed,
                    motion_heading=st.motion_heading, race_t=race_t)
 
@@ -165,11 +177,19 @@ def step_tech(state: TechState, keys: KeyState, params: TechParams = DEFAULT_TEC
     regrip_t = max(0.0, state.regrip_t - dt)
     entry_t = max(0.0, state.entry_t - dt)
     spin = state.spin
+    spin_t = state.spin_t + dt if state.spin else 0.0
     start_used = state.start_used
     regrip_cause = None
 
     def beta_now() -> float:
         return wrap_angle(heading - motion)
+
+    def end_spin(reason: str) -> None:
+        nonlocal spin, spin_t
+        if spin:
+            ev.append(TechEvent("spin_end", t, {"duration": spin_t, "reason": reason}))
+        spin = False
+        spin_t = 0.0
 
     # 1. Drift end: Shift released, or speed too low to keep drifting.
     if mode == DRIFT and (not keys.drift or v < p.drift_v_min):
@@ -188,7 +208,7 @@ def step_tech(state: TechState, keys: KeyState, params: TechParams = DEFAULT_TEC
             windows = (windows + (p.w_ib,))[-p.max_windows:]
         mode = SLIDE
         v_esc = v - p.dv_esc
-        spin = False
+        end_spin("drift_end")
 
     # 2. Drift start candidates (rising Shift with an arrow, or arrow change while Shift held).
     cand = None
@@ -225,13 +245,14 @@ def step_tech(state: TechState, keys: KeyState, params: TechParams = DEFAULT_TEC
                 bonus += p.g_newcut * ramp
             gauge, boosters = _add_gauge(gauge, boosters, bonus, p)
             drift_gauge += bonus
+            tan_pre = tan
             tan = min(p.tan_max, tan + p.d_t_init)
             tan_side = side
             entry_t = p.t_entry
             tsl = 0.0
-            spin = False
+            end_spin("new_drift")
             ev.append(TechEvent("drift_start", t, {
-                "kind": cand, "side": side, "speed": v, "beta": beta_now(),
+                "kind": cand, "side": side, "speed": v, "beta": beta_now(), "tan": tan_pre,
             }))
 
     # 3. SLIDE: drag taps, regrip by the opposite arrow, slide end.
@@ -284,12 +305,12 @@ def step_tech(state: TechState, keys: KeyState, params: TechParams = DEFAULT_TEC
 
     if mode == DRIFT:
         if rise_fwd is not None:
-            spin = False
+            end_spin("forward")
         elif fall_fwd and not spin:
             spin = True
             ev.append(TechEvent("spin", t, {"speed": v}))
     else:
-        spin = False
+        end_spin("not_drift")
 
     # 5. Speed: throttle / brake, instant boost, boosters, drag taps.
     ib_running = ib_t > 0.0
@@ -394,7 +415,7 @@ def step_tech(state: TechState, keys: KeyState, params: TechParams = DEFAULT_TEC
         v_esc=v_esc, tan=tan, tan_side=tan_side,
         gauge=gauge, boosters=boosters, boost_t=boost_t, windows=windows,
         ib_t=ib_t, kkeul_t=kkeul_t, regrip_t=regrip_t, entry_t=entry_t, spin=spin,
-        arrow_order=order, steer_dir=sdir, prev_keys=keys,
+        arrow_order=order, steer_dir=sdir, prev_keys=keys, spin_t=spin_t,
     )
     return new, ev
 

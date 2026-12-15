@@ -9,6 +9,7 @@ import numpy as np
 
 from kartbot.physics import DEFAULT_PARAMS, KartParams, KartState, step_kart, wrap_angle
 from kartbot.track import Track
+from kartbot.tech.keys import KeyDriver
 from kartbot.tracks import get_track
 from kartbot.types import N_RAYS, RAY_MAX, Action, Driver, Observation
 
@@ -54,7 +55,7 @@ class KartEnv:
         return self._observe(), self._info(off_track=abs(self._lat) > self.track.width / 2)
 
     def step(self, action: Action) -> tuple[Observation, float, bool, bool, dict]:
-        action = action.clipped()
+        action = self._normalise_action(action)
         tr = self.track
         p = self.params
         dt = p.dt
@@ -63,7 +64,7 @@ class KartEnv:
 
         offtrack_pre = abs(self._lat) > half_w
         on_pad = self._on_boost_pad(self._s)
-        self._state = step_kart(self._state, action, p, offtrack_pre, on_pad)
+        self._physics_step(action, offtrack_pre, on_pad)
         self._t += dt
 
         prev_s = self._s
@@ -113,6 +114,14 @@ class KartEnv:
         return obs, float(reward), terminated, truncated, info
 
     # ----------------------------------------------------------------- helpers
+    def _normalise_action(self, action: Action):
+        """Input preparation for step(). Subclasses may accept other input types."""
+        return action.clipped()
+
+    def _physics_step(self, action, offtrack: bool, on_pad: bool) -> None:
+        """Advance the kart state by one control step (legacy: step_kart)."""
+        self._state = step_kart(self._state, action, self.params, offtrack, on_pad)
+
     def _place(self, s: float, speed: float, offset: float = 0.0, dheading: float = 0.0) -> None:
         tr = self.track
         t_vec = tr.tangent_at(s)
@@ -180,8 +189,10 @@ def run_episode(env: KartEnv, driver: Driver, seed: int = 0, record: bool = Fals
     traj = [info["pos"]] if record else []
     total = 0.0
     terminated = truncated = False
+    key_driver = isinstance(driver, KeyDriver)
     while not (terminated or truncated):
-        obs, reward, terminated, truncated, info = env.step(driver.act(obs))
+        action = driver.act_keys(obs) if key_driver else driver.act(obs)
+        obs, reward, terminated, truncated, info = env.step(action)
         total += reward
         if record:
             traj.append(info["pos"])

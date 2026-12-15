@@ -19,6 +19,7 @@ expected to count it.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from kartbot.types import Action
@@ -103,36 +104,49 @@ class Rollover:
         return steer_of(self.order)
 
 
+class SigmaDelta:
+    """Three-level sigma-delta modulator: a commanded steer in [-1, 1] becomes -1, 0 or +1 per
+    substep (+1 = left, -1 = right). The running error stays within 0.5, so the average over N
+    substeps is within 0.5 / N of the command. The error carries across calls until reset()."""
+
+    def __init__(self) -> None:
+        self._err = 0.0
+
+    def reset(self) -> None:
+        self._err = 0.0
+
+    def step(self, steer: float) -> int:
+        steer = min(1.0, max(-1.0, float(steer)))
+        acc = self._err + steer
+        out = max(-1, min(1, round(acc)))
+        self._err = acc - out
+        return out
+
+
 class LegacyKeyAdapter:
     """Convert a continuous legacy `Action` into per-substep keys.
 
-    Steer: three-level sigma-delta. Each substep emits -1, 0 or +1 (right, none, left) so that
-    the running error between commanded and emitted steer stays within 0.5, which carries across
-    control steps; the average over N substeps is within 0.5/N of the commanded steer.
-    Throttle > 0.05 holds `up`, < -0.05 holds `down`. `drift` holds Shift; `boost` holds the
-    booster key. `up2` is never used by the adapter.
+    Steer: SigmaDelta per substep (see above). Throttle > 0.05 holds `up`, < -0.05 holds
+    `down`. `drift` holds Shift; `boost` holds the booster key. `up2` is never used by the
+    adapter.
     """
 
     def __init__(self, n_sub: int = 4) -> None:
         if n_sub < 1:
             raise ValueError("n_sub must be >= 1")
         self.n_sub = int(n_sub)
-        self._err = 0.0
+        self._sd = SigmaDelta()
 
     def reset(self) -> None:
-        self._err = 0.0
+        self._sd.reset()
 
     def convert(self, action: Action) -> KeyAction:
-        steer = min(1.0, max(-1.0, float(action.steer)))
         thr = float(action.throttle)
         up = thr > THROTTLE_DEADBAND
         down = thr < -THROTTLE_DEADBAND
         frames = []
         for _ in range(self.n_sub):
-            acc = self._err + steer
-            out = round(acc)
-            out = max(-1, min(1, out))
-            self._err = acc - out
+            out = self._sd.step(action.steer)
             frames.append(KeyState(
                 up=up,
                 down=down,
@@ -142,3 +156,19 @@ class LegacyKeyAdapter:
                 boost=bool(action.boost),
             ))
         return KeyAction(frames=tuple(frames))
+
+
+class KeyDriver(ABC):
+    """Driver that outputs key frames directly (one KeyAction per control step).
+
+    kartbot.env.run_episode calls act_keys() for these and act() for legacy Drivers.
+    """
+
+    name: str = "key_driver"
+
+    def reset(self) -> None:
+        """Called before each episode. Default: no state to reset."""
+
+    @abstractmethod
+    def act_keys(self, obs) -> KeyAction:
+        ...
