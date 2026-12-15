@@ -10,7 +10,11 @@ Recipe (PLAN.md section 4):
 
 Usage:
     python -m kartbot.train [--quick] [--seed S] [--generations G] [--warm-start]
-                            [--throttle-bias B] [--out PATH]
+                            [--throttle-bias B] [--tracks SPEC] [--normalize-by-length]
+                            [--out PATH] [--force]
+
+--tracks takes the same SPEC as the benchmark (default: train). Writing the committed
+models/es_policy.npz with any other track set needs --force.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import numpy as np
 from kartbot.drivers.policy import DEFAULT_MODEL_PATH, LearnedDriver, MLPPolicy
 from kartbot.drivers.pure_pursuit import PurePursuitDriver
 from kartbot.env import KartEnv, run_episode
-from kartbot.tracks import TRAIN_TRACKS
+from kartbot.tracks import TRAIN_TRACKS, resolve_tracks
 
 DEFAULTS = dict(
     population=32,
@@ -47,15 +51,17 @@ DEFAULTS = dict(
 def _eval_task(task):
     """Roll out one parameter vector on each named track. Runs in a worker process.
 
-    Returns one tuple per track: (return, finished, lap_time, progress_frac).
+    Returns one tuple per track: (return, finished, lap_time, progress_frac, fitness).
+    fitness = return, or return / (track length / 1000 m) when normalize is set.
     """
-    flat, track_names, seed = task
+    flat, track_names, seed, normalize = task
     driver = LearnedDriver(MLPPolicy(flat))
     out = []
     for name in track_names:
         env = KartEnv(name, seed=seed)
         r = run_episode(env, driver, seed=seed, record=False)
-        out.append((r["return"], r["finished"], r["lap_time"], r["progress_frac"]))
+        fit = r["return"] / (env.track.length / 1000.0) if normalize else r["return"]
+        out.append((r["return"], r["finished"], r["lap_time"], r["progress_frac"], fit))
     return out
 
 
@@ -112,22 +118,29 @@ def centered_ranks(x: np.ndarray) -> np.ndarray:
 
 def _summarise(results):
     """results: list over candidates of list over tracks of tuples."""
-    returns = np.array([[t[0] for t in per] for per in results])   # (P, tracks)
+    fitness = np.array([[t[4] for t in per] for per in results])   # (P, tracks)
     finished = np.array([[t[1] for t in per] for per in results])  # (P, tracks)
-    return returns.mean(axis=1), finished.sum(axis=1)
+    return fitness.mean(axis=1), finished.sum(axis=1)
 
 
 def train(generations: int = DEFAULTS["generations"], population: int = DEFAULTS["population"],
           seed: int = 0, warm_start: bool = False, throttle_bias: float = 0.0,
           out: str | Path = DEFAULT_MODEL_PATH, workers: int = DEFAULTS["workers"],
-          eval_every: int = DEFAULTS["eval_every"], log=print) -> dict:
+          eval_every: int = DEFAULTS["eval_every"], log=print, track_names=None,
+          normalize_by_length: bool = False, force: bool = False) -> dict:
+    track_names = tuple(track_names) if track_names is not None else tuple(TRAIN_TRACKS)
     if population % 2:
         raise ValueError("population must be even (antithetic pairs)")
+    if (Path(out).resolve() == Path(DEFAULT_MODEL_PATH).resolve()
+            and track_names != tuple(TRAIN_TRACKS) and not force):
+        raise ValueError(
+            f"refusing to overwrite {DEFAULT_MODEL_PATH} with a model trained on "
+            f"{list(track_names)}; use a different --out, or --force")
     t_start = time.time()
     rng = np.random.default_rng(seed)
     policy = MLPPolicy.random_init(rng, throttle_bias=throttle_bias)
     if warm_start:
-        policy = behaviour_clone_last_layer(policy, TRAIN_TRACKS, seed=seed)
+        policy = behaviour_clone_last_layer(policy, track_names, seed=seed)
         log("warm start: behaviour-cloned pure pursuit into output layer")
 
     theta = policy.get_flat()
@@ -150,7 +163,7 @@ def train(generations: int = DEFAULTS["generations"], population: int = DEFAULTS
             noise = rng.standard_normal((half, n))
             eps = np.vstack([noise, -noise])                      # antithetic pairs
             gen_seed = seed * 1000 + gen                          # one fixed seed per generation
-            tasks = [(theta + sigma * e, tuple(TRAIN_TRACKS), gen_seed) for e in eps]
+            tasks = [(theta + sigma * e, track_names, gen_seed, normalize_by_length) for e in eps]
             results = pool.map(_eval_task, tasks, chunksize=1)
             fitness, fin = _summarise(results)
             ever_finished += int(fin.sum())
@@ -186,7 +199,8 @@ def train(generations: int = DEFAULTS["generations"], population: int = DEFAULTS
 
             is_last = gen == generations - 1
             if (gen + 1) % eval_every == 0 or is_last:
-                ev = pool.map(_eval_task, [(theta, tuple(TRAIN_TRACKS), 10**6 + seed)])[0]
+                ev = pool.map(_eval_task,
+                              [(theta, track_names, 10**6 + seed, normalize_by_length)])[0]
                 score = (sum(1 for t in ev if t[1]), float(np.mean([t[0] for t in ev])))
                 log(f"  eval mean params: finished={score[0]}/{len(TRAIN_TRACKS)} "
                     f"mean_return={score[1]:.2f}")
@@ -201,7 +215,9 @@ def train(generations: int = DEFAULTS["generations"], population: int = DEFAULTS
         "sigma": [DEFAULTS["sigma_start"], DEFAULTS["sigma_end"]],
         "lr": DEFAULTS["lr"],
         "weight_decay": DEFAULTS["weight_decay"],
-        "fitness": "mean return over TRAIN_TRACKS, centred ranks, one seed per generation",
+        "fitness": "mean return over the training tracks, centred ranks, one seed per generation",
+        "tracks": list(track_names),
+        "normalize_by_length": bool(normalize_by_length),
         "warm_start": bool(warm_start),
         "throttle_bias_init": throttle_bias,
         "throttle_bias_fallback_applied": bias_fallback_applied,
@@ -210,7 +226,7 @@ def train(generations: int = DEFAULTS["generations"], population: int = DEFAULTS
         "best_eval_mean_return": best["score"][1] if best["score"] else None,
         "best_eval_per_track": [
             {"track": name, "finished": bool(t[1]), "lap_time": t[2], "return": t[0]}
-            for name, t in zip(TRAIN_TRACKS, best["eval"] or [])
+            for name, t in zip(track_names, best["eval"] or [])
         ],
         "train_wall_s": round(time.time() - t_start, 1),
         "history_last": history[-1] if history else None,
@@ -231,6 +247,12 @@ def main(argv=None) -> int:
     ap.add_argument("--throttle-bias", type=float, default=0.0,
                     help="initial bias on the throttle output")
     ap.add_argument("--workers", type=int, default=DEFAULTS["workers"])
+    ap.add_argument("--tracks", default="train",
+                    help="same SPEC as the benchmark: train (default), maps, everything, names")
+    ap.add_argument("--normalize-by-length", action="store_true",
+                    help="divide each track's return by its length in km (default off)")
+    ap.add_argument("--force", action="store_true",
+                    help="allow writing the committed models/es_policy.npz with other tracks")
     ap.add_argument("--out", type=Path, default=DEFAULT_MODEL_PATH)
     args = ap.parse_args(argv)
 
@@ -238,7 +260,8 @@ def main(argv=None) -> int:
     population = args.population or (8 if args.quick else DEFAULTS["population"])
     train(generations=generations, population=population, seed=args.seed,
           warm_start=args.warm_start, throttle_bias=args.throttle_bias, out=args.out,
-          workers=args.workers)
+          workers=args.workers, track_names=resolve_tracks(args.tracks),
+          normalize_by_length=args.normalize_by_length, force=args.force)
     return 0
 
 

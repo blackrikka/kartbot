@@ -4,6 +4,10 @@ Writes <out>/results.csv, <out>/results.md and <out>/trajectories.png.
 
 Usage:
     python -m kartbot.benchmark [--seeds 0 1 2] [--train-if-missing] [--out results]
+                                [--tracks SPEC]
+
+SPEC is a group (default, all5, train, heldout, maps, everything) or comma-separated names.
+The default SPEC is the five built-in tracks, so the default output does not change.
 """
 
 from __future__ import annotations
@@ -21,7 +25,8 @@ import numpy as np  # noqa: E402
 from kartbot.drivers.policy import DEFAULT_MODEL_PATH, LearnedDriver  # noqa: E402
 from kartbot.drivers.pure_pursuit import PurePursuitDriver  # noqa: E402
 from kartbot.env import KartEnv, run_episode  # noqa: E402
-from kartbot.tracks import ALL_TRACKS, HELDOUT_TRACKS, TRAIN_TRACKS, get_track  # noqa: E402
+from kartbot.tracks import (ALL_TRACKS, HELDOUT_TRACKS, TRAIN_TRACKS, get_track,  # noqa: E402
+                            map_tracks, resolve_tracks)
 from kartbot.types import Driver  # noqa: E402
 
 CSV_COLUMNS = ["driver", "track", "split", "seed", "finished", "lap_time_s", "progress_frac"]
@@ -33,6 +38,8 @@ def _split_of(track: str) -> str:
         return "train"
     if track in HELDOUT_TRACKS:
         return "heldout"
+    if track not in ALL_TRACKS and track in map_tracks():
+        return "imported"
     return "other"
 
 
@@ -171,8 +178,11 @@ def main(argv=None) -> int:
                     help="train the learned driver if models/es_policy.npz is absent")
     ap.add_argument("--out", type=Path, default=Path("results"))
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
+    ap.add_argument("--tracks", default="default",
+                    help="default | all5 | train | heldout | maps | everything | name,name,...")
     args = ap.parse_args(argv)
-    run(args.seeds, args.out, train_if_missing=args.train_if_missing, model_path=args.model)
+    run(args.seeds, args.out, train_if_missing=args.train_if_missing, model_path=args.model,
+        tracks=resolve_tracks(args.tracks))
     return 0
 
 

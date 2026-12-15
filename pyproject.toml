@@ -24,5 +24,8 @@ real = [
 [tool.setuptools.packages.find]
 include = ["kartbot*"]
 
+[tool.setuptools.package-data]
+kartbot = ["maps/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
