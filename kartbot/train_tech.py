@@ -11,15 +11,28 @@ is the unchanged environment return (optionally divided by track length in km).
 --action-space keys: TechMLP 38 -> 32 -> 32 -> 7 raw key levels per control step (ablation,
     no warm start by default). Keys are held for the whole control step.
 
+Reward options (docs/REWARD_PLAN.md; off by default, so the default fitness is unchanged):
+    --shape outcome   fitness = return + 0.52 * S (technique credits and penalties from
+                      kartbot.tech.shaping), minus a lap-time penalty above the reference lap
+                      (reference_laps(): the committed option policy on the same tracks).
+                      Best model: (finished, mean shaped return).
+    --label-map v2    rapid-family rule labels (drift_straight, chain_drift, drift_rapid) are
+                      taught as option `optimise` (6 control steps) instead of `short`.
+    --bc-weight w     fitness -= w * 0.52 * mean cross-entropy between the masked option logits
+                      and the rule's labels on the fixed warm-start dataset (per-km scaled when
+                      normalised). No extra rollouts.
+
 Usage:
     python -m kartbot.train_tech [--action-space options|keys] [--tracks SPEC] [--seed S]
                                  [--generations G] [--population P] [--normalize-by-length]
                                  [--countdown-s 1.0] [--warm-start | --no-warm-start]
-                                 [--quick] [--out PATH]
+                                 [--shape none|outcome] [--lap-ref-tol 0.10] [--bc-weight 0.0]
+                                 [--label-map v1|v2] [--quick] [--out PATH]
 
 --tracks takes the same SPEC as the benchmark (default: train). Default --out:
 models/es_tech_options.npz or models/es_tech_keys.npz. The committed policies
-models/es_policy.npz and models/es_policy_village.npz are never written by this module.
+models/es_policy.npz, models/es_policy_village.npz and models/es_tech_options.npz are never
+written by this module (an explicit --out is required for options: the default is refused).
 """
 
 from __future__ import annotations
@@ -28,6 +41,7 @@ import argparse
 import multiprocessing as mp
 import time
 from collections import Counter
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -38,13 +52,17 @@ from kartbot.drivers.tech_option import (DEFAULT_KEYS_MODEL, DEFAULT_OPTIONS_MOD
 from kartbot.drivers.tech_rule import TechRuleDriver
 from kartbot.env import run_episode
 from kartbot.tech.env import TechKartEnv
+from kartbot.tech.shaping import (DEFAULT_SHAPING, RETURN_PER_S, rollout_shaped,
+                                  shaped_fitness)
 from kartbot.tech.stats import classify, run_with_events, summarise
-from kartbot.tracks import TRAIN_TRACKS, resolve_tracks
+from kartbot.tracks import TRAIN_TRACKS, get_track, resolve_tracks
 from kartbot.train import centered_ranks
 
 ROOT = Path(__file__).resolve().parents[1]
-PROTECTED = (ROOT / "models" / "es_policy.npz", ROOT / "models" / "es_policy_village.npz")
+PROTECTED = (ROOT / "models" / "es_policy.npz", ROOT / "models" / "es_policy_village.npz",
+             ROOT / "models" / "es_tech_options.npz")
 ACTION_SPACES = ("options", "keys")
+SHAPES = ("none", "outcome")
 DEFAULT_OUT = {"options": DEFAULT_OPTIONS_MODEL, "keys": DEFAULT_KEYS_MODEL}
 N_OUT = {"options": OPTION_OUT, "keys": KEYS_OUT}
 THROTTLE_OUT = {"options": 1, "keys": 0}   # output index that gets the fallback bias
@@ -64,15 +82,20 @@ DEFAULTS = dict(
 )
 QUICK = dict(generations=3, population=8)
 
-# TechRuleDriver scheduler label -> option the warm start teaches
-LABEL_TO_OPTION = {
+# TechRuleDriver scheduler label -> option the warm start teaches (label map v1, the shipped one)
+LABEL_TO_OPTION_V1 = {
     "cruise": "none", "wait": "none", "start_boost": "none",
     "drift_opt": "optimise", "drift_rapid": "short", "drift_straight": "short",
     "chain_drift": "short", "drift_full": "full", "newcut": "newcut",
     "drag_tap": "drag_tap", "instant_boost": "ib_fire", "link": "ib_fire",
     "booster": "boost",
 }
-SKIP_LABELS = ("hold", "release")   # mid-drift decisions of the rule, not option starts
+RAPID_FAMILY = ("drift_straight", "chain_drift", "drift_rapid")
+# v2: the rapid family is taught as `optimise` (6 control steps, see docs/REWARD_PLAN.md E2)
+LABEL_TO_OPTION_V2 = {**LABEL_TO_OPTION_V1, **{lab: "optimise" for lab in RAPID_FAMILY}}
+LABEL_MAPS = {"v1": LABEL_TO_OPTION_V1, "v2": LABEL_TO_OPTION_V2}
+LABEL_TO_OPTION = LABEL_TO_OPTION_V1      # backwards-compatible name (v1)
+SKIP_LABELS = ("hold", "release")         # mid-drift decisions of the rule, not option starts
 
 
 def _make_driver(space: str, policy: TechMLP):
@@ -83,25 +106,45 @@ def _make_driver(space: str, policy: TechMLP):
 def _eval_task(task):
     """Roll out one parameter vector on each named track (worker process).
 
-    Returns one tuple per track: (return, finished, lap_time, progress_frac, fitness).
+    task = (flat, space, track_names, seed, normalize, countdown_s, shape, lap_refs, cfg).
+    Returns one tuple per track:
+        (return, finished, lap_time, progress_frac, fitness, selection_value)
+    fitness is the ES fitness (per km when normalised). selection_value is the plain return for
+    shape "none" and the un-normalised shaped return for shape "outcome" (best-model score).
     """
-    flat, space, track_names, seed, normalize, countdown_s = task
+    flat, space, track_names, seed, normalize, countdown_s, shape, lap_refs, cfg = task
     policy = TechMLP(N_OUT[space], flat)
     driver = _make_driver(space, policy)
     out = []
     for name in track_names:
         env = TechKartEnv(name, seed=seed, countdown_s=countdown_s)
-        r = run_episode(env, driver, seed=seed, record=False)
-        fit = r["return"] / (env.track.length / 1000.0) if normalize else r["return"]
-        out.append((r["return"], r["finished"], r["lap_time"], r["progress_frac"], fit))
+        km = env.track.length / 1000.0
+        if shape == "none":
+            r = run_episode(env, driver, seed=seed, record=False)
+            fit = r["return"] / km if normalize else r["return"]
+            out.append((r["return"], r["finished"], r["lap_time"], r["progress_frac"], fit,
+                        r["return"]))
+        else:
+            r = rollout_shaped(env, driver, seed=seed, cfg=cfg)
+            ref = lap_refs.get(name)
+            raw = shaped_fitness(r, r["S"], cfg, ref)
+            fit = shaped_fitness(r, r["S"], cfg, ref, km=km if normalize else None)
+            out.append((r["return"], r["finished"], r["lap_time"], r["progress_frac"], fit, raw))
     return out
 
 
+def _score(ev, shape: str) -> tuple:
+    col = 0 if shape == "none" else 5
+    return (sum(1 for t in ev if t[1]), float(np.mean([t[col] for t in ev])))
+
+
 # -------------------------------------------------------------- warm start
-def collect_rule_data(track_names, seed: int, countdown_s: float):
-    """Run TechRuleDriver and record (features, steer, throttle, option label) at every
-    control step where the rule starts a new decision (skipping its mid-drift holds)."""
-    feats, steers, throttles, labels = [], [], [], []
+def collect_rule_dataset(track_names, seed: int, countdown_s: float) -> dict:
+    """Run TechRuleDriver and record, at every control step where the rule starts a new decision
+    (skipping its mid-drift holds): features, steer, throttle, the rule's raw label and the
+    option legal mask at that observation (used by the BC term)."""
+    legal_helper = OptionDriver(TechMLP(OPTION_OUT))      # legal() only reads the parameters
+    feats, steers, throttles, raw, legal = [], [], [], [], []
     for name in track_names:
         env = TechKartEnv(name, seed=seed, countdown_s=countdown_s)
         drv = TechRuleDriver()
@@ -116,10 +159,22 @@ def collect_rule_data(track_names, seed: int, countdown_s: float):
                 feats.append(obs.to_vector_v2().astype(np.float64))
                 steers.append(pp["steer"])
                 throttles.append(pp["throttle"])
-                labels.append(LABEL_TO_OPTION.get(drv.last_label, "none"))
+                raw.append(drv.last_label)
+                legal.append(legal_helper.legal(obs))
             obs, _, term, trunc, _ = env.step(act)
             done = term or trunc
-    return np.asarray(feats), np.asarray(steers), np.asarray(throttles), labels
+    return {
+        "feats": np.asarray(feats), "steers": np.asarray(steers),
+        "throttles": np.asarray(throttles), "raw": raw,
+        "legal": np.asarray(legal, dtype=bool).reshape(len(raw), -1),
+    }
+
+
+def collect_rule_data(track_names, seed: int, countdown_s: float, label_map: str = "v1"):
+    """(features, steers, throttles, option labels) for the warm start under a label map."""
+    ds = collect_rule_dataset(track_names, seed, countdown_s)
+    labels = [LABEL_MAPS[label_map].get(r, "none") for r in ds["raw"]]
+    return ds["feats"], ds["steers"], ds["throttles"], labels
 
 
 def warm_start_last_layer(policy: TechMLP, feats, steers, throttles, labels,
@@ -146,6 +201,38 @@ def warm_start_last_layer(policy: TechMLP, feats, steers, throttles, labels,
     policy.arrays["w3"][:] = W[:-1]
     policy.arrays["b3"][:] = W[-1]
     return policy
+
+
+def bc_cross_entropy(policy: TechMLP, feats, option_idx, legal) -> float:
+    """Mean cross-entropy of the softmax over the LEGAL option logits against the rule's option.
+
+    feats (N, 38), option_idx (N,) indices into OPTIONS, legal (N, len(OPTIONS)) bool. Illegal
+    options get zero probability. Every target must be legal (see train: other samples are
+    dropped and counted in the meta)."""
+    option_idx = np.asarray(option_idx, dtype=int)
+    legal = np.asarray(legal, dtype=bool)
+    rows = np.arange(len(option_idx))
+    if not legal[rows, option_idx].all():
+        raise ValueError("a target option is illegal under its mask")
+    logits = policy.forward(np.asarray(feats, dtype=np.float64))[:, 2:2 + len(OPTIONS)]
+    z = np.where(legal, logits, -np.inf)
+    z = z - z.max(axis=1, keepdims=True)
+    logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+    return float(-logp[rows, option_idx].mean())
+
+
+def reference_laps(track_names, countdown_s: float = 1.0, seed: int = 0,
+                   ref_path=DEFAULT_OPTIONS_MODEL) -> dict:
+    """Lap time (s since GO) of the reference option policy on each track; None if it does not
+    finish. Measured once at train start (the committed models/es_tech_options.npz by default;
+    read only)."""
+    pol = TechMLP.load(ref_path)
+    out = {}
+    for name in track_names:
+        env = TechKartEnv(name, seed=seed, countdown_s=countdown_s)
+        r = run_episode(env, OptionDriver(pol), seed=seed)
+        out[name] = float(r["lap_time"]) if r["finished"] else None
+    return out
 
 
 def label_counts(labels) -> dict:
@@ -179,6 +266,29 @@ def _detail_eval(policy: TechMLP, space: str, track_names, seed: int, countdown_
     return per, dict(option_counts)
 
 
+def _shaping_detail(policy: TechMLP, space: str, track_names, countdown_s: float, cfg,
+                    lap_refs: dict) -> list:
+    """Shaping score per track for the saved policy (detail seed 0)."""
+    out = []
+    for name in track_names:
+        env = TechKartEnv(name, seed=0, countdown_s=countdown_s)
+        r = rollout_shaped(env, _make_driver(space, policy), seed=0, cfg=cfg)
+        ref = lap_refs.get(name)
+        out.append({
+            "track": name,
+            "finished": bool(r["finished"]),
+            "lap_time": r["lap_time"],
+            "lap_ref": ref,
+            "return": round(r["return"], 3),
+            "S": round(r["S"], 3),
+            "shaped_return": round(shaped_fitness(r, r["S"], cfg, ref), 3),
+            "parts": {k: round(v, 3) for k, v in r["summary"]["parts"].items()},
+            "ib_fires": r["summary"]["ib_fires"],
+            "ib_gains": r["summary"]["ib_gains"],
+        })
+    return out
+
+
 def _write_guard(out: Path) -> None:
     if out.resolve() in [p.resolve() for p in PROTECTED]:
         raise ValueError(f"refusing to write the committed policy {out}")
@@ -191,9 +301,18 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
           out: str | Path | None = None, workers: int = DEFAULTS["workers"],
           eval_every: int = DEFAULTS["eval_every"], log=print, track_names=None,
           normalize_by_length: bool = False, countdown_s: float = 1.0,
-          force: bool = False) -> dict:
+          force: bool = False, shape: str = "none", lap_ref_tol: float = 0.10,
+          bc_weight: float = 0.0, label_map: str = "v1") -> dict:
     if action_space not in ACTION_SPACES:
         raise ValueError(f"action_space must be one of {ACTION_SPACES}")
+    if shape not in SHAPES:
+        raise ValueError(f"shape must be one of {SHAPES}")
+    if label_map not in LABEL_MAPS:
+        raise ValueError(f"label_map must be one of {tuple(LABEL_MAPS)}")
+    if bc_weight < 0.0:
+        raise ValueError("bc_weight must be >= 0")
+    if bc_weight > 0.0 and action_space != "options":
+        raise ValueError("the BC term is defined for the option policy only")
     if warm_start is None:
         warm_start = action_space == "options"
     if warm_start and action_space != "options":
@@ -205,15 +324,35 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
         raise ValueError("population must be even (antithetic pairs)")
 
     t_start = time.time()
+    cfg = replace(DEFAULT_SHAPING, lap_ref_tol=float(lap_ref_tol))
+    lap_refs = reference_laps(track_names, countdown_s) if shape == "outcome" else {}
+    if shape == "outcome":
+        log("reference lap times: " + ", ".join(f"{k} {v if v is None else round(v, 2)}"
+                                                 for k, v in lap_refs.items()))
     rng = np.random.default_rng(seed)
     n_out = N_OUT[action_space]
     policy = TechMLP.random_init(rng, n_out)
+
+    ds = None
+    labels = None
+    if warm_start or bc_weight > 0.0:
+        ds = collect_rule_dataset(track_names, seed, countdown_s)
+        labels = [LABEL_MAPS[label_map].get(r, "none") for r in ds["raw"]]
     warm_info = None
     if warm_start:
-        feats, steers, throttles, labels = collect_rule_data(track_names, seed, countdown_s)
-        policy = warm_start_last_layer(policy, feats, steers, throttles, labels)
-        warm_info = {"samples": int(len(labels)), "labels": label_counts(labels)}
-        log(f"warm start: {len(labels)} rule decisions fitted into the output layer")
+        policy = warm_start_last_layer(policy, ds["feats"], ds["steers"], ds["throttles"], labels)
+        warm_info = {"samples": int(len(labels)), "labels": label_counts(labels),
+                     "label_map": label_map}
+        log(f"warm start ({label_map}): {len(labels)} rule decisions fitted into the output layer")
+    bc = None
+    bc_info = None
+    if bc_weight > 0.0:
+        idx = np.array([OPTIONS.index(lab) for lab in labels], dtype=int)
+        keep = ds["legal"][np.arange(len(idx)), idx]
+        bc = {"feats": ds["feats"][keep], "idx": idx[keep], "legal": ds["legal"][keep]}
+        bc_info = {"samples": int(keep.sum()), "dropped_illegal": int((~keep).sum())}
+        log(f"BC term: {bc_info['samples']} decisions, weight {bc_weight}")
+    inv_km = float(np.mean([1000.0 / get_track(n).length for n in track_names]))
     if throttle_bias:
         policy.arrays["b3"][THROTTLE_OUT[action_space]] += throttle_bias
 
@@ -229,11 +368,14 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
     bias_fallback_applied = False
     history = []
 
+    def task(params, seed_, eval_seed=None):
+        return (params, action_space, track_names, seed_ if eval_seed is None else eval_seed,
+                normalize_by_length, countdown_s, shape, lap_refs, cfg)
+
     with mp.Pool(workers) as pool:
         # the starting point (warm start or random init) is a candidate for "best" too
-        ev0 = pool.map(_eval_task, [(theta, action_space, track_names, 10**6 + seed,
-                                     normalize_by_length, countdown_s)])[0]
-        score0 = (sum(1 for t in ev0 if t[1]), float(np.mean([t[0] for t in ev0])))
+        ev0 = pool.map(_eval_task, [task(theta, 10**6 + seed)])[0]
+        score0 = _score(ev0, shape)
         log(f"start point: finished={score0[0]}/{len(track_names)} mean_return={score0[1]:.2f}")
         best.update(score=score0, theta=theta.copy(), gen=-1, eval=ev0)
         for gen in range(generations):
@@ -243,10 +385,13 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
             noise = rng.standard_normal((half, n))
             eps = np.vstack([noise, -noise])
             gen_seed = seed * 1000 + gen
-            tasks = [(theta + sigma * e, action_space, track_names, gen_seed, normalize_by_length,
-                      countdown_s) for e in eps]
-            results = pool.map(_eval_task, tasks, chunksize=1)
+            cands = [theta + sigma * e for e in eps]
+            results = pool.map(_eval_task, [task(c, gen_seed) for c in cands], chunksize=1)
             fitness = np.array([[t[4] for t in per] for per in results]).mean(axis=1)
+            if bc is not None:
+                ce = np.array([bc_cross_entropy(TechMLP(n_out, c), bc["feats"], bc["idx"],
+                                                bc["legal"]) for c in cands])
+                fitness = fitness - bc_weight * RETURN_PER_S * ce * (inv_km if normalize_by_length else 1.0)
             fin = np.array([[t[1] for t in per] for per in results]).sum(axis=1)
             ever_finished += int(fin.sum())
 
@@ -278,9 +423,8 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
 
             is_last = gen == generations - 1
             if (gen + 1) % eval_every == 0 or is_last:
-                ev = pool.map(_eval_task, [(theta, action_space, track_names, 10**6 + seed,
-                                            normalize_by_length, countdown_s)])[0]
-                score = (sum(1 for t in ev if t[1]), float(np.mean([t[0] for t in ev])))
+                ev = pool.map(_eval_task, [task(theta, 10**6 + seed)])[0]
+                score = _score(ev, shape)
                 log(f"  eval mean params: finished={score[0]}/{len(track_names)} "
                     f"mean_return={score[1]:.2f}")
                 if score > best["score"]:
@@ -289,6 +433,8 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
     best_policy = TechMLP(n_out, best["theta"])
     per_track, option_counts = _detail_eval(best_policy, action_space, track_names, 0,
                                             countdown_s)
+    shaping_per_track = (_shaping_detail(best_policy, action_space, track_names, countdown_s,
+                                         cfg, lap_refs) if shape == "outcome" else None)
     meta = {
         "action_space": action_space,
         "seed": seed,
@@ -297,13 +443,22 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
         "sigma": [DEFAULTS["sigma_start"], DEFAULTS["sigma_end"]],
         "lr": DEFAULTS["lr"],
         "weight_decay": DEFAULTS["weight_decay"],
-        "fitness": "mean return over the training tracks (per km if normalised), centred ranks, "
-                   "one seed per generation",
+        "fitness": ("mean shaped return over the training tracks (per km if normalised), "
+                    "centred ranks, one seed per generation" if shape == "outcome" else
+                    "mean return over the training tracks (per km if normalised), centred "
+                    "ranks, one seed per generation"),
         "tracks": list(track_names),
         "countdown_s": countdown_s,
         "normalize_by_length": bool(normalize_by_length),
         "options": list(OPTIONS) if action_space == "options" else None,
         "warm_start": warm_info,
+        "label_map": label_map,
+        "shape": shape,
+        "shaping": asdict(cfg) if shape == "outcome" else None,
+        "lap_ref_tol": float(lap_ref_tol),
+        "reference_laps": lap_refs if shape == "outcome" else None,
+        "bc_weight": float(bc_weight),
+        "bc": bc_info,
         "throttle_bias_init": throttle_bias,
         "throttle_bias_fallback_applied": bias_fallback_applied,
         "best_gen": best["gen"],
@@ -312,6 +467,7 @@ def train(action_space: str = "options", generations: int = DEFAULTS["generation
         "detail_seed": 0,
         "detail_per_track": per_track,
         "detail_option_counts": option_counts,
+        "shaping_per_track": shaping_per_track,
         "train_wall_s": round(time.time() - t_start, 1),
         "history_last": history[-1] if history else None,
     }
@@ -334,10 +490,19 @@ def main(argv=None) -> int:
     ws.add_argument("--warm-start", dest="warm_start", action="store_true", default=None)
     ws.add_argument("--no-warm-start", dest="warm_start", action="store_false")
     ap.add_argument("--throttle-bias", type=float, default=0.0)
+    ap.add_argument("--shape", choices=SHAPES, default="none",
+                    help="none: fitness is the env return; outcome: return + shaping (see module doc)")
+    ap.add_argument("--lap-ref-tol", type=float, default=0.10,
+                    help="with --shape outcome: lap time may be this fraction over the reference")
+    ap.add_argument("--bc-weight", type=float, default=0.0,
+                    help="weight of the BC cross-entropy term (options only; 0 = off)")
+    ap.add_argument("--label-map", choices=tuple(LABEL_MAPS), default="v1",
+                    help="rule label -> option map for the warm start (v2: rapid family = optimise)")
     ap.add_argument("--workers", type=int, default=DEFAULTS["workers"])
     ap.add_argument("--quick", action="store_true", help="3 generations, population 8")
     ap.add_argument("--out", type=Path, default=None,
-                    help="default: models/es_tech_options.npz or models/es_tech_keys.npz")
+                    help="default: models/es_tech_options.npz or models/es_tech_keys.npz "
+                         "(the options default is a committed file and is refused: pass --out)")
     args = ap.parse_args(argv)
 
     generations = args.generations if args.generations is not None else (
@@ -347,7 +512,9 @@ def main(argv=None) -> int:
     train(action_space=args.action_space, generations=generations, population=population,
           seed=args.seed, warm_start=args.warm_start, throttle_bias=args.throttle_bias,
           out=args.out, workers=args.workers, track_names=resolve_tracks(args.tracks),
-          normalize_by_length=args.normalize_by_length, countdown_s=args.countdown_s)
+          normalize_by_length=args.normalize_by_length, countdown_s=args.countdown_s,
+          shape=args.shape, lap_ref_tol=args.lap_ref_tol, bc_weight=args.bc_weight,
+          label_map=args.label_map)
     return 0
 
 
