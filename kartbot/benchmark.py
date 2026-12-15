@@ -294,7 +294,7 @@ def _tech_cell(rows, dname, physics, tname, key):
     sub = [r for r in rows if r["driver"] == dname and r["physics"] == physics
            and r["track"] == tname]
     if not sub:
-        return "n/a"
+        return "-"
     if key == "rate":
         return f"{sum(r['finished'] for r in sub)}/{len(sub)}"
     laps = [float(r["lap_time_s"]) for r in sub if r["finished"]]
@@ -317,9 +317,10 @@ def write_tech_md(rows: list[dict], lap_agg: dict, entries, tracks: list[str], s
         f"Seeds: {', '.join(map(str, seeds))}. Countdown before GO: {countdown_s:g} s "
         f"(tech physics only; legacy episodes have none). Tracks: {', '.join(tracks)}.",
         "",
-        "Legacy drivers run on both legacy and tech physics. `n/a` = driver not defined on that "
-        "physics. `accidental` = adapter-made arrow edges (drift starts, taps, boosts) per "
-        "episode, counted only for legacy-action drivers on tech physics.",
+        "Legacy drivers run on both legacy and tech physics; tech-only drivers (tech_rule, "
+        "tech_options, tech_keys) run on tech physics only. `accidental` = adapter-made arrow "
+        "edges (drift starts, taps, boosts) per episode, counted only for legacy-action drivers "
+        "on tech physics.",
         "",
         "## Completion rate (finished laps / episodes)", "",
         head, sep,

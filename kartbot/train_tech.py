@@ -15,9 +15,10 @@ Usage:
     python -m kartbot.train_tech [--action-space options|keys] [--tracks SPEC] [--seed S]
                                  [--generations G] [--population P] [--normalize-by-length]
                                  [--countdown-s 1.0] [--warm-start | --no-warm-start]
-                                 [--quick] [--out PATH] [--force]
+                                 [--quick] [--out PATH]
 
-Default --out: models/es_tech_options.npz or models/es_tech_keys.npz. The committed policies
+--tracks takes the same SPEC as the benchmark (default: train). Default --out:
+models/es_tech_options.npz or models/es_tech_keys.npz. The committed policies
 models/es_policy.npz and models/es_policy_village.npz are never written by this module.
 """
 

@@ -23,7 +23,7 @@ Requires Python 3.11 or newer. Tested with Python 3.13.
 
 ```bash
 pip install -e ".[dev]"          # numpy, matplotlib, pytest
-pytest -q                        # 74 tests, a few seconds
+pytest -q                        # 239 tests, about 20 s
 python -m kartbot.benchmark      # all drivers x all tracks -> results/ (about 3 s)
 python -m kartbot.train --quick  # 3-generation smoke test of the learned driver (under 1 s)
 python -m kartbot.train --seed 0 # full training run, about 80 s on 4 cores; writes models/es_policy.npz
@@ -164,6 +164,157 @@ How to read these numbers:
 4. Learned-driver lap times on the training tracks are shorter than pure pursuit's, and this
    should not be read as learned driving being better.
 
+## Technique simulation (experimental)
+
+Opt-in, separate physics in `kartbot/tech/` (used only through `TechKartEnv`). It models some
+KartRider driving techniques (drift states, instant boost, cutting, drag taps, link, momentum,
+start boost) on top of the legacy kart. **Every technique number in this section is a guess.**
+The mechanics come from a community wiki page for the PC game, which says itself that it may
+contain wrong statements. The model is a plausible sim of those mechanics, **not the real game's
+physics**; real-game frame timing is unverified. `kartbot/real/`, the legacy physics, the committed
+policies `models/es_policy.npz` and `models/es_policy_village.npz`, and the default benchmark
+output are unchanged. Design and the full list of guessed values: `docs/TECH_PLAN.md`,
+`kartbot/tech/params.py`.
+
+### What is modelled
+
+- Input is key-level: each 20 Hz control step has 4 physics substeps of 12.5 ms, and each substep
+  has key states (up, down, left, right, Shift, booster, up2). Steering uses press order (the most
+  recent arrow still held wins). Legacy `Action`s are turned into keys by sigma-delta PWM, which can
+  create accidental arrow edges; the env counts them.
+- States GRIP, DRIFT (Shift held) and SLIDE (Shift released). Drift class (short / optimised /
+  full) comes from how long Shift was held and the maximum slip angle.
+- Gauge (boosters at 1.0, max 2), momentum T, instant-boost windows opened at drift end, link,
+  cutting and new cutting with the swallow window, drag taps, regrip speed loss, start boost in a
+  countdown window before GO.
+
+### Scope
+
+| Technique | In scope? | Model |
+|---|---|---|
+| Full / short / optimised drift | yes | class by Shift time and max slip; speed loss grows with slip |
+| Instant boost | yes | release and re-press a forward key inside a window after a non-short drift |
+| Rapid-fire drifting | yes | gauge bonus per drift start, decaying with hold time; windows stay open |
+| Drag / tapping, U-turn drag | yes | drift-side arrow taps in SLIDE add speed |
+| Link drift | yes | second forward key `up2` extends a running instant boost |
+| Cutting, new cutting | yes | counter-drift via Shift press or arrow flip; swallowed within 0.25 s |
+| Momentum | yes | signed T builds in drifts, decays, lifts yaw and gauge gain |
+| Double drift, short-full, full-short, twisting, rapid drag, 2 drifts + 3 instant boosts | emergent / stats only | no dedicated mechanic; the stats classifier recognises the first four patterns (twisting is never reported) |
+| Spin turn | experimental | release forward while drifting: more yaw, less grip |
+| Start boost | yes | window -0.10..+0.05 s around GO (countdown 1 s) |
+| Fast start boost, fast rapid-fire | excluded / stats only | the wiki calls one luck-based, the other strictly worse |
+| Defence, straight boost, deliberate crash, draft, distance keeping, dual boost | excluded | need several karts |
+| Exceed, two-booster build, Neel build | excluded | engine-specific, build or page not provided |
+| Jumps, flat-ground condition | n/a | 2D sim |
+
+### Running it
+
+```
+pytest -q                                              # includes the tech tests
+python -m kartbot.benchmark --physics tech --tech-stats --seeds 0 1 2 --tracks everything --out results
+python -m kartbot.benchmark --physics tech --tech-stats --countdown-s 0 --seeds 0 1 2 \
+       --tracks everything --out results/tech_countdown0            # countdown off
+python -m kartbot.train_tech --action-space options --tracks oval,kidney,chicane,village_elevated_rush \
+       --normalize-by-length --seed 0 --generations 60 --out models/es_tech_options.npz   # about 4 min, 4 cores
+python -m kartbot.train_tech --action-space keys --tracks oval,kidney,chicane,village_elevated_rush \
+       --normalize-by-length --seed 0 --generations 30 --out models/es_tech_keys.npz      # ablation
+python -m kartbot.train_tech --quick                   # smoke test, a few seconds
+python -m kartbot.tech.video --track village_elevated_rush --driver tech_rule --out media/tech_village_elevated_rush.mp4
+python -m kartbot.tech.video --track hairpin --driver tech_rule --out media/tech_hairpin.mp4
+```
+
+The benchmark writes `results_tech.csv`, `results_tech.md` and, with `--tech-stats`,
+`tech_stats.csv` (counts and seconds per technique, per completed lap). Those files live under
+`results/`, which is gitignored; the tables below are copied from them. The option policy is
+used if `models/es_tech_options.npz` exists; `tech_options_warmstart` uses
+`models/es_tech_options_warmstart.npz`, the least-squares warm start alone, made with
+`python -m kartbot.train_tech --action-space options --tracks oval,kidney,chicane,village_elevated_rush --normalize-by-length --generations 0 --out models/es_tech_options_warmstart.npz`.
+
+The video shows the drift state, speed and slip, the drift gauge and boosters, signed momentum T,
+the instant-boost window and running instant boost, the boost timer, and the technique label
+active now. It is rendered at the 20 Hz control rate (real time).
+
+### Option policy and the training recipe
+
+`tech_options` is an MLP 38 -> 32 -> 32 -> 10. It outputs steer, throttle and eight option logits
+(none, short, optimise, full, newcut, drag tap, instant-boost fire, booster). A macro executor
+takes a decision only at a control-step boundary, masks illegal options from the observation (no
+drift start when slow or swallowed, no drag tap outside SLIDE, no fire without an open window, no
+booster without one), and runs the chosen macro with its sub-step timing. The countdown start boost
+is run by the executor, not learned. Warm start: a class-balanced least-squares fit of the output
+layer to TechRuleDriver's decisions, then the same OpenAI-ES recipe as `kartbot/train.py`
+(population 32, sigma 0.08 to 0.03, Adam, centred ranks, Pool(4)). The fitness is the unchanged
+environment return, divided by track length in km here (`--normalize-by-length`). The start point
+(warm start or random init) is also a candidate for the saved "best" policy.
+
+Warm-start weighting: the rule drifts rarely on the train tracks, so an unweighted fit learns
+"cruise" only. Weighting each sample by the inverse frequency of its label fixed this.
+
+### Results (seeds 0, 1, 2; countdown 1 s; every track)
+
+Completion rate and mean lap time, from `results/results_tech.md`. Legacy drivers run on both
+physics. `oval`, `kidney`, `chicane` are the train split; `hairpin` and `snake` are held out. The
+village map is an imported map that was in the option policy's training set, so its column is not
+a held-out result.
+
+| driver (physics) | oval | kidney | chicane | hairpin (held out) | snake (held out) | village (in training) |
+|---|---|---|---|---|---|---|
+| pure_pursuit (legacy) | 3/3, 18.7 s | 3/3, 20.7 s | 3/3, 20.6 s | 3/3, 19.6 s | 3/3, 30.1 s | 3/3, 44.5 s |
+| pure_pursuit (tech) | 3/3, 17.6 s | 3/3, 19.6 s | 3/3, 19.5 s | 0/3, DNF | 3/3, 28.7 s | 3/3, 43.0 s |
+| learned_es (legacy) | 3/3, 13.6 s | 3/3, 15.5 s | 3/3, 15.2 s | 0/3, DNF | 3/3, 23.6 s | 0/3, DNF |
+| learned_es (tech) | 3/3, 16.2 s | 0/3, DNF | 0/3, DNF | 0/3, DNF | 0/3, DNF | 0/3, DNF |
+| tech_rule (tech) | 3/3, 17.4 s | 3/3, 19.5 s | 3/3, 19.3 s | 3/3, 17.2 s | 3/3, 28.1 s | 3/3, 40.6 s |
+| **tech_options** (ES, tech) | 3/3, 14.4 s | 3/3, 17.4 s | 3/3, 16.6 s | 0/3, DNF | 3/3, 23.4 s | 3/3, 32.1 s |
+| tech_options_warmstart (no ES) | 3/3, 16.9 s | 0/3, DNF | 2/3, 19.1 s | 0/3, DNF | 0/3, DNF | 1/3, 50.4 s |
+| tech_keys (raw-key ablation) | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 |
+
+Techniques per completed lap (tech physics, all six tracks, seeds 0 to 2):
+
+| driver | drift short | drift optimised | drift full | instant boost | rapid fire | drag | link | cutting | new cutting | start boost | distinct of 11 | accidental events / episode |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tech_rule | 0.00 | 11.44 | 0.39 | 7.67 | 2.28 | 0.00 | 0.17 | 1.28 | 0.44 | 1.00 | 8 | 0.0 |
+| tech_options (ES) | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 1 | 0.0 |
+| tech_options_warmstart | 19.67 | 4.67 | 0.00 | 4.67 | 3.17 | 0.17 | 0.00 | 0.50 | 0.00 | 1.00 | 7 | 0.0 |
+| learned_es (legacy policy on tech) | 0.00 | 0.00 | 2.33 | 0.00 | 1.00 | 1.00 | 0.00 | 0.00 | 9.33 | 0.00 | 4 | 12.5 |
+
+The learned_es row has only 3 completed laps in total, so its per-lap counts are not meaningful.
+
+Countdown off (`--countdown-s 0`, no start boost, lap time from reset): completion is the same
+except tech_options_warmstart, which finishes 9/18 episodes instead of 6/18. Lap times are about
+1 to 2 s longer for the tech-physics drivers, which lose the start boost; the legacy drivers are
+unchanged. Full table: `results/tech_countdown0/results_tech.md`.
+
+### Caveats
+
+- **The option policy is faster than the rule driver, but it does not use techniques.** Its best
+  checkpoint (generation 59) takes no drift, instant boost or drag at all. In the seed 0 detail run
+  it made 1611 `none` decisions, 76 waits and 4 start boosts, and no other option. The ES return
+  favours the faster line it found, which uses no drifts. I did not isolate why drifts lose time
+  on these tracks in this model. The lap-time gap is therefore a controller gap, not a technique
+  gain. The rule driver with its straight-line
+  techniques switched off (`TechRuleDriver(d_straight=-1.0)`, one-off check on seed 0, not saved)
+  (start boost kept) takes 17.65 s on oval against 17.35 s with them: in this model the techniques
+  are worth 0.3 s on oval and 2.7 s on the village map. The option policy's speed advantage is about 3 s on oval, and it
+  does not come from techniques.
+- **The warm-start policy shows the executor can use techniques, but ES does not keep them.**
+  Without ES it uses short drifts, instant boosts, rapid fire and drag taps, but it only finishes
+  6 of 18 episodes.
+- **Keys ablation: nothing finished.** Raw key-level ES (30 generations, random init) learned
+  almost no driving. This matches the plan: sub-step timing cannot be found by this search.
+- **Legacy policies do not transfer to tech physics.** The legacy-trained `learned_es` finishes
+  oval but not kidney, chicane or village on tech physics, with 12.5 accidental technique events
+  per episode from PWM steering. The rule-based pure pursuit fails hairpin on tech physics (0/3).
+- **Held-out generalisation:** `tech_options` fails on hairpin (0/3, the same as pure pursuit on
+  tech physics); it completes snake.
+- **Countdown comparability:** tech physics starts 1 s before GO and gives a start boost in a
+  window around GO; lap time is counted from GO. Legacy episodes have no countdown and no start
+  boost, and their lap time counts from reset, which is the race start in that physics. The table
+  above uses the countdown; the countdown-off table is in `results/`.
+- **Instant boost and link seconds in `tech_stats.csv` are nominal** (the window length), not a
+  measured speed gain.
+- All of these numbers depend on the guessed values in `kartbot/tech/params.py`. Changing a guess
+  can change the ranking, and it has not been checked against the real game.
+
 ## Real-game adapter (UNTESTED against the real game)
 
 `kartbot/real/` has four modules:
@@ -215,8 +366,13 @@ kartbot/
   types.py  track.py  tracks.py  physics.py  env.py
   drivers/  pure_pursuit.py  policy.py
   train.py  benchmark.py
+  tech/     keys.py  params.py  physics.py  env.py  observation.py  macros.py  stats.py  video.py
+  drivers/  tech_rule.py  tech_option.py   (option policy and raw-key ablation)
+  train_tech.py                   ES trainer for the tech physics (options or keys)
   real/     perception.py  keys.py  game_env.py  config_example.json   (UNTESTED)
 models/es_policy.npz     committed trained weights
+models/es_tech_*.npz     tech-physics policies (options, keys, options warm start)
+media/                   driving videos (tech_*.mp4 from kartbot.tech.video)
 results/                 generated by the benchmark (gitignored)
 tests/                   pytest suite
 docs/PLAN.md             design notes
