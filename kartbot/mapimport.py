@@ -50,7 +50,7 @@ def _read_rgb(path) -> np.ndarray:
 
 
 def _downscale_factor(shape, max_side: int) -> int:
-    return max(1, int(math.ceil(max(shape[0], shape[1]) / float(max_side))))
+    return max(1, math.ceil(max(shape[0], shape[1]) / float(max_side)))
 
 
 def _box_downscale(arr: np.ndarray, f: int) -> np.ndarray:
@@ -202,7 +202,7 @@ def skeletonize(mask: np.ndarray) -> np.ndarray:
         changed = False
         for step in (0, 1):
             nb = _ring(img)
-            p2, p3, p4, p5, p6, p7, p8, p9 = nb
+            p2, p4, p6, p8 = nb[0], nb[2], nb[4], nb[6]
             b = sum(v.astype(np.int8) for v in nb)
             seq = nb + [nb[0]]
             a = sum((~seq[i] & seq[i + 1]).astype(np.int8) for i in range(8))
@@ -292,20 +292,29 @@ def order_loop(skel: np.ndarray) -> np.ndarray:
     return np.array([(c, r) for r, c in path], dtype=float)
 
 
-def half_width_px(skel_pts: np.ndarray, mask: np.ndarray) -> float:
-    """Median distance (px) from skeleton points to the nearest road-boundary pixel."""
-    m = np.asarray(mask, dtype=bool)
-    edge = m & ~_erode(m, 1)
-    bnd = np.argwhere(edge)[:, ::-1].astype(float)          # (x, y)
-    pts = np.asarray(skel_pts, dtype=float)
-    if len(bnd) == 0 or len(pts) == 0:
-        return 0.0
-    dmin = np.empty(len(pts))
+def _min_dist(pts: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    out = np.empty(len(pts))
     chunk = 512
     for i in range(0, len(pts), chunk):
-        d2 = ((pts[i:i + chunk, None, :] - bnd[None, :, :]) ** 2).sum(axis=2)
-        dmin[i:i + chunk] = np.sqrt(d2.min(axis=1))
-    return float(np.median(dmin))
+        d2 = ((pts[i:i + chunk, None, :] - targets[None, :, :]) ** 2).sum(axis=2)
+        out[i:i + chunk] = np.sqrt(d2.min(axis=1))
+    return out
+
+
+def half_width_px(skel_pts: np.ndarray, mask: np.ndarray) -> float:
+    """Median half width (px) of the road around the skeleton.
+
+    The road edge lies between the last road pixel centre and the first background pixel
+    centre, so per skeleton point we average the distances to both, then take the median.
+    """
+    m = np.asarray(mask, dtype=bool)
+    inner = np.argwhere(m & ~_erode(m, 1))[:, ::-1].astype(float)   # (x, y) road boundary
+    outer = np.argwhere(~m & _dilate(m, 1))[:, ::-1].astype(float)  # background next to road
+    pts = np.asarray(skel_pts, dtype=float)
+    if len(inner) == 0 or len(outer) == 0 or len(pts) == 0:
+        return 0.0
+    edge_mid = 0.5 * (_min_dist(pts, inner) + _min_dist(pts, outer))
+    return float(np.median(edge_mid))
 
 
 # ---------------------------------------------------------------- road mask
@@ -340,7 +349,7 @@ def road_mask(img: np.ndarray, mode: str = "brightness", threshold: float | None
     img = np.asarray(img, dtype=float)
     h, w = img.shape[:2]
     if crop is not None:
-        x0, y0, x1, y1 = (int(round(v)) for v in crop)
+        x0, y0, x1, y1 = (round(v) for v in crop)
         x0, x1 = max(0, x0), min(w, x1)
         y0, y1 = max(0, y0), min(h, y1)
         if x1 <= x0 or y1 <= y0:
@@ -389,7 +398,7 @@ def smooth_resample(pts, window: int, spacing: float) -> np.ndarray:
     seg = np.hypot(*np.diff(closed, axis=0).T)
     s = np.concatenate([[0.0], np.cumsum(seg)])
     total = s[-1]
-    k = max(8, int(round(total / float(spacing))))
+    k = max(8, round(total / float(spacing)))
     t = np.linspace(0.0, total, k, endpoint=False)
     return np.column_stack([np.interp(t, s, closed[:, 0]), np.interp(t, s, closed[:, 1])])
 
@@ -436,7 +445,7 @@ def validate_centerline(cp_m, width: float) -> list[str]:
 
     k = len(c)
     ds = tr.length / k
-    sep = max(2, int(math.ceil(2.0 * width / ds)))
+    sep = max(2, math.ceil(2.0 * width / ds))
     idx = np.arange(k)
     clearance = math.inf
     for i in range(k):
@@ -490,10 +499,6 @@ def _read_outline_csv(path) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- pipeline
-def _parse_xy(v):
-    return float(v[0]), float(v[1])
-
-
 def import_map(img_path, name: str, length_m: float, *, mode: str = "brightness",
                threshold: float | None = None, invert: bool = False, road_color=None,
                tol: float = 0.15, crop=None, width_m: float | None = None,
@@ -550,7 +555,6 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
         pts_px = _read_outline_csv(outline_csv) / f
         if width_m is None:
             raise MapImportError("--outline-csv needs --width-m (no road mask to measure width)")
-        info["centre_source"] = "outline_csv"
     else:
         crop_ds = None if crop is None else tuple(v / f for v in crop)
         mask = road_mask(img, mode=mode, threshold=threshold, invert=invert,
@@ -588,7 +592,6 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
 
     perim_px = float(np.hypot(*np.diff(np.vstack([pts_px, pts_px[:1]]), axis=0).T).sum())
     m_per_px = length_m / perim_px
-    info["centre_source"] = info.get("centre_source", "skeleton")
 
     half_px = None
     if mask is not None:
@@ -746,7 +749,7 @@ def save_debug_png(img, debug_info: dict, path) -> Path:
         ax2.plot([sx], [sy], "o", color="magenta", ms=6)
         nx, ny = cen[min(len(cen) - 1, 8)]
         ax2.annotate("", xy=(nx, ny), xytext=(sx, sy),
-                     arrowprops=dict(arrowstyle="->", color="magenta", lw=2))
+                     arrowprops={"arrowstyle": "->", "color": "magenta", "lw": 2})
         ax2.set_title(f"centreline (cyan), start (magenta); {tr.length:.0f} m, "
                       f"width {tr.width:.1f} m, {len(debug_info.get('warnings', []))} warnings")
     else:
