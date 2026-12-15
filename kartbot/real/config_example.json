@@ -1,0 +1,39 @@
+{
+  "_comment": "UNTESTED against the real game. All numbers are placeholders: calibrate them with the README steps before any live run. Keys starting with _ are ignored.",
+  "_warning": "Automating KartRider online likely violates the publisher's ToS. Offline / time-trial only, at your own risk. Keyboard + screen capture only. No anti-cheat bypass exists or is intended.",
+
+  "capture": {
+    "_comment": "mss monitor region of the minimap: left/top are screen pixels, width/height the size of the crop.",
+    "monitor": {"left": 1600, "top": 80, "width": 300, "height": 300}
+  },
+
+  "perception": {
+    "_comment": "hsv: hue in degrees [0,360), saturation and value in [0,1]. Road colour is a placeholder grey. kart_px is the (column, row) of the kart inside the crop. px_per_m is minimap pixels per metre. kart_heading_rad = pi/2 means the minimap rotates so the kart points up.",
+    "hsv_road_lo": [0.0, 0.0, 0.25],
+    "hsv_road_hi": [360.0, 0.2, 0.8],
+    "kart_px": [150.0, 150.0],
+    "px_per_m": 4.0,
+    "kart_heading_rad": 1.5707963
+  },
+
+  "keys": {
+    "_comment": "backend: dry_run | pydirectinput (Windows) | pynput. keymap maps roles to key names (pynput uses Key.<name> for named keys, e.g. shift, ctrl, left).",
+    "backend": "dry_run",
+    "keymap": {
+      "left": "left",
+      "right": "right",
+      "up": "up",
+      "down": "down",
+      "drift": "shift",
+      "boost": "ctrl"
+    },
+    "pwm_window": 3,
+    "deadband": 0.2
+  },
+
+  "loop": {
+    "hz": 20.0,
+    "countdown_s": 3,
+    "kill_key": "f12"
+  }
+}
