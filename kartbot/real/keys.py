@@ -19,6 +19,7 @@ the config, and every held key is released in a finally block and at interpreter
 from __future__ import annotations
 
 import atexit
+import os
 from dataclasses import dataclass, field
 
 from kartbot.types import Action
@@ -32,6 +33,20 @@ DEFAULT_KEYMAP = {
     "boost": "ctrl",
 }
 BACKENDS = ("dry_run", "pydirectinput", "pynput")
+ROLES = ("left", "right", "up", "down", "drift", "boost")
+# Steer-only mode: the bot drives steering and the user holds Up (and drift/boost) by hand.
+STEER_ONLY_ROLES = ("left", "right")
+# Set this environment variable to make every non-dry backend raise LiveBackendBlocked.
+# The test suite sets it, so subprocesses it starts cannot send keys either.
+BLOCK_LIVE_ENV = "KARTBOT_BLOCK_LIVE_KEYS"
+
+
+class LiveBackendBlocked(ImportError):
+    """A live keyboard backend was requested while live keys are blocked (tests only).
+
+    Subclasses ImportError so that code expecting a missing optional dependency sees the same
+    kind of error.
+    """
 
 
 @dataclass
@@ -48,6 +63,9 @@ class KeyController:
     pwm_window: int = 3
     deadband: float = 0.2
     echo: object = None   # optional callable(str), e.g. print, to show each key event
+    # Roles this controller may press and release. Keys of other roles are never touched,
+    # so in steer-only mode a key the user holds by hand (Up) is never released here.
+    roles: tuple = ROLES
 
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
@@ -55,6 +73,10 @@ class KeyController:
         if self.pwm_window < 1:
             raise ValueError("pwm_window must be >= 1")
         self.keymap = {**DEFAULT_KEYMAP, **self.keymap}
+        self.roles = tuple(self.roles)
+        bad = [r for r in self.roles if r not in ROLES]
+        if bad:
+            raise ValueError(f"unknown roles {bad}; choose from {ROLES}")
         self.events: list[KeyEvent] = []
         self._held: set[str] = set()
         self._frame = 0
@@ -81,12 +103,17 @@ class KeyController:
             want.add(self.keymap["drift"])
         if a.boost:
             want.add(self.keymap["boost"])
+        # keep only the keys of this controller's roles
+        want = {k for k in want if k in self._role_keys()}
         self._set_held(want)
         self._frame += 1
 
+    def _role_keys(self) -> set[str]:
+        return {self.keymap[r] for r in self.roles}
+
     def release_all(self) -> None:
-        """Release every key this controller may have pressed. Safe to call repeatedly."""
-        for key in sorted(set(self.keymap.values())):
+        """Release every key of this controller's roles. Safe to call repeatedly."""
+        for key in sorted(self._role_keys()):
             if key in self._held:
                 self._emit("up", key)
             else:
@@ -143,6 +170,11 @@ class _DryRun:
 class _PyDirectInput:
     def __init__(self):
         import pydirectinput  # lazy: Windows only
+        # pydirectinput sleeps PAUSE seconds (0.1 s by default) after every call, which alone
+        # caps the loop well below 20 Hz. FAILSAFE is the corner-mouse abort; the F12 kill switch
+        # is the stop mechanism here.
+        pydirectinput.PAUSE = 0
+        pydirectinput.FAILSAFE = False
         self._p = pydirectinput
 
     def key_down(self, key: str) -> None:
@@ -172,6 +204,10 @@ class _Pynput:
 def _make_backend(name: str):
     if name == "dry_run":
         return _DryRun()
+    if name not in BACKENDS:
+        raise ValueError(name)
+    if os.environ.get(BLOCK_LIVE_ENV):
+        raise LiveBackendBlocked(f"live backend {name!r} is blocked by {BLOCK_LIVE_ENV} (tests)")
     if name == "pydirectinput":
         try:
             return _PyDirectInput()

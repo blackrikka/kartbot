@@ -196,6 +196,11 @@ def estimate_shift(prev: np.ndarray, cur: np.ndarray) -> tuple[float, float]:
 
 
 # ------------------------------------------------------------ observation
+DEFAULT_MARKER_RADIUS_PX = 4.0
+RING_WIDTH_PX = 2.0      # the on-road test looks at pixels in (R, R + RING_WIDTH_PX]
+ON_ROAD_MIN_FRAC = 0.5   # share of road pixels in the ring needed to call the kart on-road
+
+
 @dataclass(frozen=True)
 class PerceptionConfig:
     hsv_road_lo: tuple[float, float, float]
@@ -203,6 +208,9 @@ class PerceptionConfig:
     kart_px: tuple[float, float]          # (u, v) of the kart on the frame
     px_per_m: float
     kart_heading_rad: float = math.pi / 2  # rotating minimap: kart points up
+    # The kart icon is not road-coloured. A disk of this radius around kart_px is treated as
+    # road for ray marching, and is ignored by the speed estimate and by road_frac.
+    kart_marker_radius_px: float = DEFAULT_MARKER_RADIUS_PX
 
     @classmethod
     def from_dict(cls, d: dict) -> "PerceptionConfig":
@@ -212,7 +220,69 @@ class PerceptionConfig:
             kart_px=tuple(float(x) for x in d["kart_px"]),
             px_per_m=float(d["px_per_m"]),
             kart_heading_rad=float(d.get("kart_heading_rad", math.pi / 2)),
+            kart_marker_radius_px=float(d.get("kart_marker_radius_px", DEFAULT_MARKER_RADIUS_PX)),
         )
+
+    def to_dict(self) -> dict:
+        """JSON-ready dict that from_dict() reads back to an equal config."""
+        return {
+            "hsv_road_lo": [float(x) for x in self.hsv_road_lo],
+            "hsv_road_hi": [float(x) for x in self.hsv_road_hi],
+            "kart_px": [float(x) for x in self.kart_px],
+            "px_per_m": float(self.px_per_m),
+            "kart_heading_rad": float(self.kart_heading_rad),
+            "kart_marker_radius_px": float(self.kart_marker_radius_px),
+        }
+
+
+# ------------------------------------------------------------ kart marker
+def marker_disk(shape: tuple[int, int], cfg: PerceptionConfig) -> np.ndarray:
+    """Boolean (H, W) mask of the pixels whose centre lies within the kart marker radius."""
+    return _disk(shape, cfg.kart_px, cfg.kart_marker_radius_px)
+
+
+def _disk(shape, centre, radius: float) -> np.ndarray:
+    H, W = shape[0], shape[1]
+    rows, cols = np.mgrid[0:H, 0:W]
+    du = cols + 0.5 - centre[0]
+    dv = rows + 0.5 - centre[1]
+    return du * du + dv * dv <= radius * radius
+
+
+def with_marker_as_road(mask: np.ndarray, cfg: PerceptionConfig) -> np.ndarray:
+    """Road mask with the kart marker disk forced to road. Used for ray marching."""
+    mask = np.asarray(mask, dtype=bool)
+    return mask | marker_disk(mask.shape, cfg)
+
+
+def mask_without_marker(mask: np.ndarray, cfg: PerceptionConfig) -> np.ndarray:
+    """Road mask with the kart marker disk removed. Used for the speed estimate, because a
+    static icon would otherwise pull the estimated map translation toward zero."""
+    mask = np.asarray(mask, dtype=bool)
+    return mask & ~marker_disk(mask.shape, cfg)
+
+
+def frame_signals(mask: np.ndarray, cfg: PerceptionConfig) -> tuple[bool, float]:
+    """(on_road, road_frac) from a raw road mask.
+
+    on_road: the ring just outside the kart marker is mostly road. An off-road kart still gets
+    lateral_offset 0 from obs_from_frame, so this is the signal the watchdog needs.
+    road_frac: share of road pixels in the frame, ignoring the marker disk.
+    """
+    mask = np.asarray(mask, dtype=bool)
+    disk = marker_disk(mask.shape, cfg)
+    r = cfg.kart_marker_radius_px
+    rows, cols = np.mgrid[0:mask.shape[0], 0:mask.shape[1]]
+    d2 = (cols + 0.5 - cfg.kart_px[0]) ** 2 + (rows + 0.5 - cfg.kart_px[1]) ** 2
+    ring = (d2 > r * r) & (d2 <= (r + RING_WIDTH_PX) ** 2)
+    if ring.any():
+        on_road = float(mask[ring].mean()) >= ON_ROAD_MIN_FRAC
+    else:
+        on_road = False
+    free = ~disk
+    n_free = int(free.sum())
+    road_frac = float((mask & free).sum()) / n_free if n_free else 0.0
+    return bool(on_road), road_frac
 
 
 def obs_from_frame(frame: np.ndarray, cfg: PerceptionConfig, speed: float,
@@ -225,16 +295,20 @@ def obs_from_frame(frame: np.ndarray, cfg: PerceptionConfig, speed: float,
     heading_error is approximated from the centreline point 5 m ahead, because the kart is
     always aligned with the frame's "up" direction. lateral_offset = (R - L) / (R + L) from the
     measured edge distances, which is dimensionless; it is 0 when the kart is off-road.
+    The kart marker disk is treated as road so that the marker does not blind the rays.
     """
     if mask is None:
         mask = road_mask_from_rgb(frame, cfg.hsv_road_lo, cfg.hsv_road_hi)
+    road = with_marker_as_road(mask, cfg)
     origin = np.asarray(cfg.kart_px, dtype=float)
     h = cfg.kart_heading_rad
-    rays_m = rays_from_mask(mask, origin, h, cfg.px_per_m)
+    rays_m = rays_from_mask(road, origin, h, cfg.px_per_m)
     rays = np.clip(rays_m / RAY_MAX, 0.0, 1.0).astype(np.float32)
-    ahead = centerline_from_mask(mask, origin, h, cfg.px_per_m)
-    l_m, r_m = lateral_from_mask(mask, origin, h, cfg.px_per_m)
-    lateral = 0.0 if l_m + r_m <= 1e-6 else (r_m - l_m) / (r_m + l_m)
+    ahead = centerline_from_mask(road, origin, h, cfg.px_per_m)
+    l_m, r_m = lateral_from_mask(road, origin, h, cfg.px_per_m)
+    on_road, _ = frame_signals(mask, cfg)
+    # off-road the marker disk is a tiny road patch, so gate lateral on the on-road signal
+    lateral = 0.0 if (not on_road or l_m + r_m <= 1e-6) else (r_m - l_m) / (r_m + l_m)
     heading_error = -math.atan2(ahead[0, 1], ahead[0, 0])
     heading_error = (heading_error + math.pi) % (2.0 * math.pi) - math.pi
     return Observation(

@@ -160,3 +160,92 @@ def test_off_road_origin_gives_zero_rays_and_centreline(oval_frame):
     rays = P.rays_from_mask(mask, origin, math.pi / 2, PPM)
     assert np.all(rays == 0.0)
     assert np.all(P.centerline_from_mask(mask, origin, 0.0, PPM) == 0.0)
+
+
+# ---------------------------------------------------- kart marker and signals
+def _icon(img, origin, size=4):
+    """Paint a red square icon (not road-coloured) centred on origin, like the kart marker."""
+    out = img.copy()
+    c0 = int(origin[0]) - size // 2
+    r0 = int(origin[1]) - size // 2
+    out[r0:r0 + size, c0:c0 + size] = (255, 0, 0)
+    return out
+
+
+def _cfg(origin, heading, radius=P.DEFAULT_MARKER_RADIUS_PX):
+    return P.PerceptionConfig(hsv_road_lo=ROAD_LO, hsv_road_hi=ROAD_HI, kart_px=origin,
+                              px_per_m=PPM, kart_heading_rad=heading,
+                              kart_marker_radius_px=radius)
+
+
+def test_marker_icon_does_not_blind_rays(oval_frame):
+    track, img, _, x0, y1 = oval_frame
+    pos, heading = _pose(track, 0.3, 3.0, 0.0)
+    origin = world_to_px(pos, x0, y1)
+    cfg = _cfg(origin, heading)
+    clean = P.obs_from_frame(img, cfg, speed=0.0)
+    with_icon = P.obs_from_frame(_icon(img, origin), cfg, speed=0.0)
+    # without the marker fix the origin reads off-road and every ray comes back 0
+    assert with_icon.rays.max() > 0.0
+    assert np.max(np.abs(with_icon.rays - clean.rays)) * RAY_MAX_M < 1.5
+    assert with_icon.lateral_offset == pytest.approx(clean.lateral_offset, abs=0.05)
+    assert np.max(np.abs(with_icon.centerline_ahead - clean.centerline_ahead)) < 1.5
+
+
+RAY_MAX_M = 50.0
+
+
+def test_frame_signals_on_road_and_off_road(oval_frame):
+    track, img, mask, x0, y1 = oval_frame
+    pos, heading = _pose(track, 0.0, 0.0, 0.0)
+    cfg = _cfg(world_to_px(pos, x0, y1), heading)
+    on_road, frac = P.frame_signals(mask, cfg)
+    assert on_road is True
+    assert 0.0 < frac < 1.0
+    off = _cfg((0.0, 0.0), heading)          # frame corner is grass
+    on_road, frac = P.frame_signals(mask, off)
+    assert on_road is False
+    # off-road kart: lateral is 0 and the watchdog signal is False
+    obs = P.obs_from_frame(img, off, speed=0.0, mask=mask)
+    assert obs.lateral_offset == 0.0
+
+
+def test_frame_signals_all_grass_has_zero_road_frac():
+    mask = np.zeros((40, 40), dtype=bool)
+    on_road, frac = P.frame_signals(mask, _cfg((20.0, 20.0), math.pi / 2))
+    assert (on_road, frac) == (False, 0.0)
+
+
+def test_marker_helpers_remove_disk_and_add_it_back():
+    mask = np.zeros((30, 30), dtype=bool)
+    cfg = _cfg((15.0, 15.0), math.pi / 2, radius=3.0)
+    disk = P.marker_disk(mask.shape, cfg)
+    assert disk[15, 15] and not disk[0, 0]
+    assert P.with_marker_as_road(mask, cfg)[15, 15]
+    full = np.ones_like(mask)
+    stripped = P.mask_without_marker(full, cfg)
+    assert not stripped[disk].any() and stripped[~disk].all()
+
+
+def test_speed_estimate_ignores_static_marker():
+    rng = np.random.default_rng(1)
+    road = rng.random((64, 80)) > 0.5
+    cfg = _cfg((40.0, 32.0), math.pi / 2, radius=6.0)
+    # a big static icon sits on the marker in both frames; it is identical, so it adds a
+    # peak at zero shift. Masking it out leaves the road translation
+    prev = road.copy()
+    cur = np.roll(road, (2, -3), axis=(0, 1))
+    prev[P.marker_disk(prev.shape, cfg)] = True
+    cur[P.marker_disk(cur.shape, cfg)] = True
+    a = P.mask_without_marker(prev, cfg).astype(float)
+    b = P.mask_without_marker(cur, cfg).astype(float)
+    assert P.estimate_shift(a, b) == (2.0, -3.0)
+
+
+def test_perception_config_round_trip():
+    cfg = _cfg((12.5, 7.0), 1.2, radius=5.0)
+    again = P.PerceptionConfig.from_dict(cfg.to_dict())
+    assert again == cfg
+    legacy = P.PerceptionConfig.from_dict({k: v for k, v in cfg.to_dict().items()
+                                           if k != "kart_marker_radius_px"})
+    assert legacy.kart_marker_radius_px == P.DEFAULT_MARKER_RADIUS_PX

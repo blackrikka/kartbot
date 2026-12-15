@@ -185,3 +185,62 @@ def test_config_example_loads_and_has_required_sections():
         assert section in cfg
     assert "_warning" not in cfg
     assert cfg["keys"]["backend"] == "dry_run"
+
+
+# ------------------------------------------------------------- key roles (task 2)
+from kartbot.real import keys as K  # noqa: E402
+
+
+def test_steer_only_never_presses_or_releases_up():
+    kc = KeyController(backend="dry_run", roles=K.STEER_ONLY_ROLES)
+    for a in [Action(throttle=1.0, steer=1.0), Action(throttle=1.0, steer=-1.0),
+              Action(throttle=1.0, drift=True, boost=True)]:
+        kc.apply(a)
+        assert "up" not in kc.held and "shift" not in kc.held and "ctrl" not in kc.held
+    kc.release_all()
+    assert all(e.key not in ("up", "down", "shift", "ctrl") for e in kc.events)
+    assert not any(e.key == "up" for e in kc.events)
+    kc.close()
+
+
+def test_roles_default_to_all_and_unknown_role_raises():
+    assert set(KeyController(backend="dry_run").roles) == set(K.ROLES)
+    with pytest.raises(ValueError, match="unknown roles"):
+        KeyController(backend="dry_run", roles=("left", "jump"))
+
+
+def test_release_all_only_touches_role_keys():
+    kc = KeyController(backend="dry_run", roles=("drift",))
+    kc.apply(Action(throttle=1.0, steer=1.0, drift=True))
+    kc.release_all()
+    released = {e.key for e in kc.events if e.op == "up"}
+    assert released == {"shift"}
+
+
+class _FakePyDirectInput:
+    """Stand-in module that records settings. It is not a keyboard and sends nothing."""
+    PAUSE = 0.1
+    FAILSAFE = True
+
+    def keyDown(self, key):  # pragma: no cover - not reached by these tests
+        raise AssertionError("fake module must not receive key events in tests")
+
+    keyUp = keyDown
+
+
+def test_pydirectinput_pause_and_failsafe_are_set(monkeypatch):
+    fake = _FakePyDirectInput()
+    monkeypatch.setitem(sys.modules, "pydirectinput", fake)
+    K._PyDirectInput()
+    assert fake.PAUSE == 0
+    assert fake.FAILSAFE is False
+
+
+def test_live_backends_are_blocked_when_env_guard_is_set(monkeypatch):
+    monkeypatch.setenv(K.BLOCK_LIVE_ENV, "1")
+    assert isinstance(K._make_backend("dry_run"), K._DryRun)
+    for name in ("pydirectinput", "pynput"):
+        with pytest.raises(K.LiveBackendBlocked):
+            K._make_backend(name)
+    with pytest.raises(ValueError):
+        K._make_backend("bogus")
