@@ -20,6 +20,7 @@ ALL_TRACKS = TRAIN_TRACKS + HELDOUT_TRACKS
 
 MAPS_DIR = Path(__file__).resolve().parent / "maps"
 MAP_FORMAT = "kartbot-track/1"
+MAP_FORMAT_CROSSING = "kartbot-track/2"   # adds crossing / bridges_frac / crossings keys
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 _N_SAMPLES = 240
@@ -91,10 +92,20 @@ def load_track_json(path) -> Track:
     """Build a Track from an imported map file. Boost pads are stored as arc fractions."""
     path = Path(path)
     data = json.loads(path.read_text())
-    if data.get("format") != MAP_FORMAT:
-        raise ValueError(f"{path}: expected format {MAP_FORMAT!r}, got {data.get('format')!r}")
+    fmt = data.get("format")
+    if fmt not in (MAP_FORMAT, MAP_FORMAT_CROSSING):
+        raise ValueError(f"{path}: expected format {MAP_FORMAT!r} or "
+                         f"{MAP_FORMAT_CROSSING!r}, got {fmt!r}")
+    crossing = "forbid"
+    bridges = None
+    if fmt == MAP_FORMAT_CROSSING and data.get("crossing", "forbid") != "forbid":
+        if data["crossing"] != "overpass":
+            raise ValueError(f"{path}: unknown crossing mode {data['crossing']!r}")
+        crossing = "overpass"
+        bridges = [float(f) for f in data.get("bridges_frac", [])]
     cp = np.asarray(data["control_points"], dtype=float)
-    track = Track(name=path.stem, control_points=cp, width=float(data["width"]))
+    track = Track(name=path.stem, control_points=cp, width=float(data["width"]),
+                  crossing=crossing, bridges=bridges)
     track.boost_pads = [(float(a) * track.length, float(b) * track.length)
                         for a, b in data.get("boost_pads_frac", [])]
     return track

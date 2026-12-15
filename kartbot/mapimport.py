@@ -19,9 +19,9 @@ from pathlib import Path
 import numpy as np
 
 from kartbot.track import Track
-from kartbot.tracks import ALL_TRACKS
+from kartbot.tracks import ALL_TRACKS, MAP_FORMAT, MAP_FORMAT_CROSSING
 
-FORMAT = "kartbot-track/1"
+FORMAT = MAP_FORMAT
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _N4 = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _DIAG = ((-1, -1), (-1, 1), (1, -1), (1, 1))
@@ -244,14 +244,142 @@ def _first_px(mask: np.ndarray):
     return int(c), int(r)
 
 
-def order_loop(skel: np.ndarray) -> np.ndarray:
+def _walk_crossings(s: np.ndarray, stroke_px: float):
+    """Ordered loop through a skeleton with X-junctions (overpass crossings).
+
+    Each junction is a region (its junction pixels dilated by the stroke radius). The walk
+    follows the skeleton as in order_loop but never visits region pixels; on entering a region
+    it leaves through the unused arm that continues straightest, adding straight pixels across
+    the region. Every region must have exactly four arms and be traversed exactly twice.
+    Returns ((N, 2) x=col, y=row pixels, number of crossings).
+    """
+    h, w = s.shape
+    jmask = s & (_crossing_number(s) >= 3)
+    if not jmask.any():
+        return order_loop(s), 0
+    r_px = max(3, int(round(stroke_px)))
+    reg_lab, n_reg = label(_dilate(jmask, r_px), connectivity=8)
+    reg_any = reg_lab > 0
+    ring_all = _dilate(reg_any, 2) & ~reg_any & s
+    ring_lab, _ = label(ring_all, connectivity=8)
+
+    region_arms: dict[int, list[int]] = {}
+    arm_info: dict[int, dict] = {}
+    for rid in range(1, n_reg + 1):
+        reg = reg_lab == rid
+        cen = np.argwhere(reg).mean(axis=0)
+        touch = _dilate(reg, 2) & ring_all
+        arms = sorted(set(ring_lab[touch].tolist()) - {0})
+        jx = (int(round(cen[1])), int(round(cen[0])))
+        if len(arms) != 4:
+            raise MapImportError(
+                f"track outline branches (junction near px {jx} has {len(arms)} arms, not "
+                "4); --allow-crossing only accepts straight overpass crossings")
+        region_arms[rid] = arms
+        for a in arms:
+            pix = np.argwhere(ring_lab == a)
+            far = pix[int(np.argmax(((pix - cen) ** 2).sum(axis=1)))]
+            arm_info[a] = {"region": rid, "exit": (int(far[0]), int(far[1])),
+                           "dir": far - cen, "pixels": pix}
+
+    visited = np.zeros_like(s)
+    used: set[int] = set()
+    trav: dict[int, list[int]] = {rid: [] for rid in range(1, n_reg + 1)}
+    starts = np.argwhere(s & ~reg_any)
+    if len(starts) == 0:
+        raise MapImportError("no closed loop found: the skeleton lies inside junctions")
+    start = (int(starts[0][0]), int(starts[0][1]))
+    path = [start]
+    visited[start] = True
+    cur = start
+    nb = _N4 + _DIAG
+
+    def inside(p):
+        return 0 <= p[0] < h and 0 <= p[1] < w
+
+    while True:
+        nxt = None
+        for dr, dc in nb:
+            p = (cur[0] + dr, cur[1] + dc)
+            if inside(p) and s[p] and not reg_any[p] and not visited[p]:
+                nxt = p
+                break
+        if nxt is not None:
+            visited[nxt] = True
+            path.append(nxt)
+            cur = nxt
+            continue
+        entry = None
+        for dr, dc in nb:
+            p = (cur[0] + dr, cur[1] + dc)
+            if inside(p) and s[p] and reg_any[p]:
+                entry = int(reg_lab[p])
+                break
+        if entry is None:
+            break
+        entry_arm = int(ring_lab[cur])
+        if entry_arm == 0 or arm_info[entry_arm]["region"] != entry:
+            raise MapImportError("track outline branches: the walk could not follow the "
+                                 "junction (try --debug-png and a smaller --close-px)")
+        if entry_arm in used:
+            break
+        used.add(entry_arm)
+        visited[ring_lab == entry_arm] = True
+        inc = np.array(cur, dtype=float) - np.array(path[max(0, len(path) - 8)], dtype=float)
+        cands = [a for a in region_arms[entry] if a not in used]
+        if not cands:
+            break
+        best = max(cands, key=lambda a: float(arm_info[a]["dir"] @ inc))
+        used.add(best)
+        visited[ring_lab == best] = True
+        trav[entry].append(len(path))
+        ex = arm_info[best]["exit"]
+        n = max(abs(ex[0] - cur[0]), abs(ex[1] - cur[1]))
+        for t in range(1, n):
+            q = (int(round(cur[0] + (ex[0] - cur[0]) * t / n)),
+                 int(round(cur[1] + (ex[1] - cur[1]) * t / n)))
+            if q != path[-1]:
+                path.append(q)
+        path.append(ex)
+        visited[ex] = True
+        cur = ex
+
+    for rid, t in trav.items():
+        if len(t) != 2:
+            jx = np.argwhere(reg_lab == rid).mean(axis=0)
+            raise MapImportError(
+                f"track outline branches: junction near px ({jx[1]:.0f},{jx[0]:.0f}) was "
+                f"passed {len(t)} time(s), expected 2 (one overpass crossing)")
+    total = int((s & ~reg_any).sum())
+    coverage = int((visited & s & ~reg_any).sum()) / max(1, total)
+    closed = len(path) > 2 and max(abs(cur[0] - start[0]), abs(cur[1] - start[1])) <= 1
+    if not closed or coverage < 0.9:
+        raise MapImportError(
+            f"track outline does not close into a loop (walk covers {coverage:.0%} of the "
+            "skeleton)")
+    pts = np.array([(c, r) for r, c in path], dtype=float)
+    return pts, n_reg
+
+
+def order_loop(skel: np.ndarray, allow_crossing: bool = False, stroke_px: float | None = None):
     """Ordered (N, 2) pixel loop (x = col, y = row) through a one-pixel-wide closed skeleton.
 
     Raises MapImportError for junctions, open ends, or a walk that does not close.
+    With allow_crossing=True, straight-through X-junctions (overpass crossings) are walked
+    and the result is (pixels, number_of_crossings); stroke_px (road thickness in px) sizes
+    the junction regions.
     """
     s = np.asarray(skel, dtype=bool)
     if s.sum() < 8:
         raise MapImportError("no closed loop found: the skeleton is too short")
+    if allow_crossing:
+        if stroke_px is None:
+            raise ValueError("order_loop(allow_crossing=True) needs stroke_px")
+        end = _first_px(s & (_neighbour_count(s) == 1))
+        if end is not None:
+            raise MapImportError(
+                f"track outline is open: it ends at px {end} and does not close into a loop")
+        return _walk_crossings(s, float(stroke_px))
     junction = _first_px(s & (_crossing_number(s) >= 3))
     if junction is not None:
         raise MapImportError(
@@ -431,12 +559,47 @@ def _first_self_crossing(c: np.ndarray):
     return None
 
 
-def validate_centerline(cp_m, width: float) -> list[str]:
-    """Raise MapImportError on a self-intersecting centreline; return warnings otherwise."""
-    tr = Track(name="check", control_points=np.asarray(cp_m, dtype=float), width=width)
+def _radii(c: np.ndarray, step: int = 3) -> np.ndarray:
+    """Circumradius at every sample of the closed polyline c (inf where undefined)."""
+    prev = np.roll(c, step, axis=0)
+    nxt = np.roll(c, -step, axis=0)
+    a = np.linalg.norm(c - prev, axis=1)
+    b = np.linalg.norm(nxt - c, axis=1)
+    cc = np.linalg.norm(nxt - prev, axis=1)
+    area2 = np.abs((c[:, 0] - prev[:, 0]) * (nxt[:, 1] - prev[:, 1])
+                   - (nxt[:, 0] - prev[:, 0]) * (c[:, 1] - prev[:, 1]))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        radius = (a * b * cc) / (2.0 * area2)
+    return np.where(np.isfinite(radius), radius, np.inf)
+
+
+def _min_radius(c: np.ndarray, step: int = 3) -> float | None:
+    """Smallest circumradius (same units as c) over the closed polyline, or None."""
+    if len(c) <= 2 * step:
+        return None
+    r = _radii(c, step)
+    r = r[np.isfinite(r)]
+    return float(r.min()) if r.size else None
+
+
+def validate_centerline(cp_m, width: float, allow_crossing: bool = False) -> list[str]:
+    """Raise MapImportError on a bad centreline; return warnings otherwise.
+
+    Default: any self-intersection is an error. allow_crossing=True: crossings must be
+    transversal overpasses (Track checks the zones); clearance ignores pairs inside a zone, and
+    crossing-only warnings are added (shallow angle, tight ear).
+    """
+    cp = np.asarray(cp_m, dtype=float)
+    if allow_crossing:
+        try:
+            tr = Track(name="check", control_points=cp, width=width, crossing="overpass")
+        except ValueError as exc:
+            raise MapImportError(f"crossing geometry refused: {exc}") from exc
+    else:
+        tr = Track(name="check", control_points=cp, width=width)
     c = tr.centerline
     warnings: list[str] = []
-    i = _first_self_crossing(c)
+    i = None if allow_crossing else _first_self_crossing(c)
     if i is not None:
         x, y = c[i]
         raise MapImportError(
@@ -447,11 +610,14 @@ def validate_centerline(cp_m, width: float) -> list[str]:
     ds = tr.length / k
     sep = max(2, math.ceil(2.0 * width / ds))
     idx = np.arange(k)
+    zone = tr.zone_mask
     clearance = math.inf
     for i in range(k):
         d = np.abs(idx - i)
         d = np.minimum(d, k - d)
         js = idx[d >= sep]
+        if allow_crossing and zone[i]:
+            js = js[~zone[js]]   # both samples inside a crossing zone: the junction itself
         if js.size:
             dist = math.sqrt(float(np.min(np.sum((c[js] - c[i]) ** 2, axis=1))))
             clearance = min(clearance, dist)
@@ -460,24 +626,27 @@ def validate_centerline(cp_m, width: float) -> list[str]:
             f"two parts of the track are only {clearance:.1f} m apart (road width {width:.1f} m): "
             "the road edges overlap. Consider a smaller --width-m.")
 
-    step = 3
-    if k > 2 * step:
-        prev = np.roll(c, step, axis=0)
-        nxt = np.roll(c, -step, axis=0)
-        a = np.linalg.norm(c - prev, axis=1)
-        b = np.linalg.norm(nxt - c, axis=1)
-        cc = np.linalg.norm(nxt - prev, axis=1)
-        area2 = np.abs((c[:, 0] - prev[:, 0]) * (nxt[:, 1] - prev[:, 1])
-                       - (nxt[:, 0] - prev[:, 0]) * (c[:, 1] - prev[:, 1]))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            radius = (a * b * cc) / (2.0 * area2)
-        radius = radius[np.isfinite(radius)]
-        if radius.size:
-            rmin = float(radius.min())
-            if rmin < width / 2.0:
+    rmin = _min_radius(c)
+    if rmin is not None and rmin < width / 2.0:
+        warnings.append(
+            f"tight corner (radius {rmin:.1f} m) is smaller than half the road width "
+            f"({width / 2.0:.1f} m): edges may fold over")
+    if allow_crossing:
+        for _, _, ang in tr.crossings:
+            if ang < 45.0:
                 warnings.append(
-                    f"tight corner (radius {rmin:.1f} m) is smaller than half the road width "
-                    f"({width / 2.0:.1f} m): edges may fold over")
+                    f"crossing angle {ang:.0f} deg is shallow (< 45): the two passes run close "
+                    "together near the junction")
+        radii = _radii(c)
+        for u, b, _ in tr.crossings:
+            gap = min((b - u) % k, (u - b) % k)
+            ear = [(u + d) % k for d in range(gap)] if (b - u) % k <= (u - b) % k \
+                else [(b + d) % k for d in range(gap)]
+            r_ear = float(np.min(radii[np.asarray(ear)]))
+            if r_ear < 12.0:
+                warnings.append(
+                    f"tight ear (radius {r_ear:.1f} m, {gap * tr.ds:.0f} m long): the kart may "
+                    "need to brake hard there")
     return warnings
 
 
@@ -504,10 +673,12 @@ def import_map(img_path, name: str, length_m: float, *, mode: str = "brightness"
                tol: float = 0.15, crop=None, width_m: float | None = None,
                clockwise: bool = False, start=None, boosts=(), outline_csv=None,
                max_side: int = 600, close_px: int = 2, open_px: int = 1,
-               min_hole_frac: float = 0.002) -> tuple[dict, dict]:
+               min_hole_frac: float = 0.002, allow_crossing: bool = False) -> tuple[dict, dict]:
     """Import one outline image. Returns (track_json, debug_info).
 
     All crop/start/boost coordinates are in the ORIGINAL image pixels (x, y).
+    allow_crossing=True accepts overpass crossings (one enclosed region per pass pair plus
+    one); the JSON is then format kartbot-track/2.
     Raises MapImportError; the exception's debug_info holds the partial results so the CLI
     can still write the debug PNG.
     """
@@ -517,7 +688,8 @@ def import_map(img_path, name: str, length_m: float, *, mode: str = "brightness"
                        invert=invert, road_color=road_color, tol=tol, crop=crop,
                        width_m=width_m, clockwise=clockwise, start=start, boosts=boosts,
                        outline_csv=outline_csv, max_side=max_side, close_px=close_px,
-                       open_px=open_px, min_hole_frac=min_hole_frac)
+                       open_px=open_px, min_hole_frac=min_hole_frac,
+                       allow_crossing=allow_crossing)
     except MapImportError as exc:
         exc.debug_info = info
         raise
@@ -525,7 +697,7 @@ def import_map(img_path, name: str, length_m: float, *, mode: str = "brightness"
 
 def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_color, tol, crop,
             width_m, clockwise, start, boosts, outline_csv, max_side, close_px, open_px,
-            min_hole_frac):
+            min_hole_frac, allow_crossing):
     if not _NAME_RE.match(name or ""):
         raise MapImportError("name must match [A-Za-z0-9_-]+")
     if name in ALL_TRACKS:
@@ -551,7 +723,10 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
     mask = None
     holes: list[int] = []
 
+    n_cross = 0
     if outline_csv is not None:
+        if allow_crossing:
+            raise MapImportError("--allow-crossing needs an image mask, not --outline-csv")
         pts_px = _read_outline_csv(outline_csv) / f
         if width_m is None:
             raise MapImportError("--outline-csv needs --width-m (no road mask to measure width)")
@@ -576,7 +751,7 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
                 "for a thin outline try --mode white or --mode color with a larger --tol")
         skel = prune_spurs(skeletonize(mask))
         info["skel"] = skel
-        if len(holes) >= 2:
+        if not allow_crossing and len(holes) >= 2:
             jn = _first_px(skel & (_crossing_number(skel) >= 3))
             if jn is None:
                 jn = (orig_w // 2, orig_h // 2)
@@ -585,10 +760,21 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
             raise MapImportError(
                 f"track outline crosses itself or branches ({len(holes)} enclosed regions; "
                 f"junction near px ({jn[0]:.0f},{jn[1]:.0f})). The simulator needs a "
-                "non-self-intersecting loop. Options: (a) check with --debug-png; (b) trace the "
-                "centreline yourself as an ordered CSV (--outline-csv), still refused if it "
-                "self-intersects.")
-        pts_px = order_loop(skel)
+                "non-self-intersecting loop. Options: (a) check with --debug-png; (b) if it is "
+                "an overpass, use --allow-crossing; (c) trace the centreline yourself as an "
+                "ordered CSV (--outline-csv), still refused if it self-intersects.")
+        if not allow_crossing:
+            pts_px = order_loop(skel)
+        else:
+            stroke_px = 2.0 * half_width_px(np.argwhere(skel)[:, ::-1].astype(float), mask)
+            pts_px, n_cross = order_loop(skel, allow_crossing=True,
+                                         stroke_px=max(1.0, stroke_px))
+            if len(holes) != 1 + n_cross:
+                raise MapImportError(
+                    f"track outline branches ({len(holes)} enclosed regions, {n_cross} "
+                    "overpass crossing(s) found). --allow-crossing only accepts loops whose "
+                    "enclosed regions are 1 + the number of straight overpass crossings.")
+        info["n_crossings"] = n_cross
 
     perim_px = float(np.hypot(*np.diff(np.vstack([pts_px, pts_px[:1]]), axis=0).T).sum())
     m_per_px = length_m / perim_px
@@ -638,8 +824,16 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
         width = 2.0 * half_px * m_per_px
         width_src = "measured"
 
-    tr = Track(name=name, control_points=cp, width=width)
-    warnings = validate_centerline(cp, width)
+    crossing_mode = "overpass" if (allow_crossing and n_cross > 0) else "forbid"
+    try:
+        tr = Track(name=name, control_points=cp, width=width, crossing=crossing_mode)
+    except ValueError as exc:
+        raise MapImportError(f"crossing geometry refused: {exc}") from exc
+    if crossing_mode == "overpass" and len(tr.crossings) != n_cross:
+        raise MapImportError(
+            f"found {len(tr.crossings)} crossing(s) on the centreline but {n_cross} at the "
+            "junction; check --debug-png")
+    warnings = validate_centerline(cp, width, allow_crossing=crossing_mode == "overpass")
 
     pads = []
     for box in boosts:
@@ -663,13 +857,18 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
         else:
             pads.append((fa, 1.0))
             pads.append((0.0, fb - 1.0))
+    for pa_, pb_ in pads:
+        if tr.zone_overlap(pa_ * tr.length, pb_ * tr.length):
+            raise MapImportError(
+                "a --boost pad overlaps an overpass crossing zone; move the pad onto one pass "
+                "away from the junction")
 
     info.update(track=tr, m_per_px=m_per_px, width=width, width_source=width_src,
                 clockwise=clockwise, warnings=warnings, length_m_actual=length_actual,
                 pts_px=pts_px)
 
     track_json = {
-        "format": FORMAT,
+        "format": FORMAT if crossing_mode == "forbid" else MAP_FORMAT_CROSSING,
         "name": name,
         "width": round(width, 3),
         "control_points": [[round(float(x), 3), round(float(y), 3)] for x, y in cp],
@@ -690,11 +889,24 @@ def _import(info, img_path, name, length_m, *, mode, threshold, invert, road_col
                 "boost": [list(b) for b in boosts], "max_side": max_side,
                 "close_px": close_px, "open_px": open_px, "min_hole_frac": min_hole_frac,
                 "outline_csv": str(outline_csv) if outline_csv is not None else None,
+                **({"allow_crossing": True} if allow_crossing else {}),
             },
         },
         "warnings": warnings,
         "notes": "approximation imported from a user-captured screenshot",
     }
+    if crossing_mode == "overpass":
+        big = tr.n_points
+        track_json["crossing"] = "overpass"
+        # one entry per crossing, in Track.crossings order (under pass, bridge pass, angle)
+        track_json["bridges_frac"] = [round(b / big, 6) for _, b, _ in tr.crossings]
+        track_json["crossings"] = [
+            {"frac_a": round(a / big, 6), "frac_b": round(b / big, 6),
+             "angle_deg": round(ang, 2)}
+            for a, b, ang in tr.crossings]
+        track_json = {k_: track_json[k_] for k_ in
+                      ("format", "name", "width", "crossing", "bridges_frac", "crossings",
+                       "control_points", "boost_pads_frac", "source", "warnings", "notes")}
     return track_json, info
 
 
@@ -752,6 +964,19 @@ def save_debug_png(img, debug_info: dict, path) -> Path:
                      arrowprops={"arrowstyle": "->", "color": "magenta", "lw": 2})
         ax2.set_title(f"centreline (cyan), start (magenta); {tr.length:.0f} m, "
                       f"width {tr.width:.1f} m, {len(debug_info.get('warnings', []))} warnings")
+        if tr.crossings:
+            # bridge pass (layer 1) orange dots, under pass blue dots, junction red crosses
+            layer = np.asarray(tr.layer) == 1
+            zone = np.asarray(tr.zone_mask) & ~layer
+            for mask_, colour in ((zone, "deepskyblue"), (layer, "orange")):
+                pts = _to_px(tr.centerline[mask_], m, cw)
+                ax2.scatter(pts[:, 0], pts[:, 1], s=3, c=colour, marker="o", linewidths=0)
+            for u, b, ang in tr.crossings:
+                jx, jy = _to_px(tr.centerline[[u]], m, cw)[0]
+                for ax in (ax1, ax2):
+                    ax.plot([jx], [jy], "x", color="red", ms=11, mew=2.5)
+            ax2.set_title(ax2.get_title() + f"; {len(tr.crossings)} overpass crossing(s), "
+                          f"angle {tr.crossings[0][2]:.0f} deg (first)")
     else:
         ax2.set_title("centreline: not available (refused before the loop was built)")
     ax1.set_xlim(*ax2.get_xlim())

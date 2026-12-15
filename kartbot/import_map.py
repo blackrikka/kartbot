@@ -56,6 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="x,y in original pixels of the start/finish line (default: topmost)")
     ap.add_argument("--boost", type=lambda s: _ints(s, 4, "--boost"), action="append",
                     default=None, help="x0,y0,x1,y1 boost pad (repeatable); shorter arc is used")
+    ap.add_argument("--allow-crossing", action="store_true",
+                    help="accept an overpass: the outline crosses itself at straight junctions "
+                         "(one enclosed region per pass pair, plus one). Writes format /2.")
     ap.add_argument("--outline-csv", type=Path, default=None,
                     help="ordered x,y pixel CSV used instead of the mask (needs --width-m)")
     ap.add_argument("--max-side", type=int, default=600)
@@ -85,7 +88,8 @@ def main(argv=None) -> int:
             road_color=args.road_color, tol=args.tol, crop=args.crop,
             width_m=args.width_m, clockwise=args.clockwise, start=args.start,
             boosts=args.boost or (), outline_csv=args.outline_csv, max_side=args.max_side,
-            close_px=args.close_px, open_px=args.open_px, min_hole_frac=args.min_hole_frac)
+            close_px=args.close_px, open_px=args.open_px, min_hole_frac=args.min_hole_frac,
+            allow_crossing=args.allow_crossing)
     except MapImportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         partial = exc.debug_info or {}

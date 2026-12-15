@@ -56,3 +56,13 @@ def ring_image(path, shape=(200, 260), ellipse=(130, 100, 80, 50), radius=4.0,
     return write_rgb(path, rgb), road
 
 
+
+
+def figure8_control_points(A: float = 200.0, B: float = 286.0, n: int = 100) -> np.ndarray:
+    """Control points of a figure-eight loop (Gerono lemniscate) with the crossing at the centre.
+
+    Sample 0 is the rightmost point of the loop, away from the crossing. The acute crossing
+    angle is about 70 deg for B = 1.43 A. Length about 1.5 km for A = 200.
+    """
+    t = np.pi / 2 + np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    return np.column_stack([A * np.sin(t), B * np.sin(t) * np.cos(t)])

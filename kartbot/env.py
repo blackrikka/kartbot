@@ -121,7 +121,12 @@ class KartEnv:
         heading = wrap_angle(math.atan2(t_vec[1], t_vec[0]) + dheading)
         self._state = KartState(x=float(p[0]), y=float(p[1]), heading=heading,
                                 speed=float(speed), motion_heading=heading)
-        self._idx, self._s, self._lat = tr.project(p)
+        if tr.crossings:
+            # on an overpass a global nearest-point search could pick the other pass
+            hint = int(round(s / tr.ds)) % tr.n_points
+            self._idx, self._s, self._lat = tr.project(p, hint_idx=hint)
+        else:
+            self._idx, self._s, self._lat = tr.project(p)
 
     def _on_boost_pad(self, s: float) -> bool:
         return any(a <= s <= b for a, b in self.track.boost_pads)
@@ -131,7 +136,8 @@ class KartEnv:
         tr = self.track
         pos = st.pos
         h = st.heading
-        dists = tr.raycast(pos, h + RAY_ANGLES_REL)
+        dists = tr.raycast(pos, h + RAY_ANGLES_REL,
+                           idx=self._idx if tr.crossings else None)
         rays = np.clip(dists / RAY_MAX, 0.0, 1.0).astype(np.float32)
         t_vec = tr.tangents[self._idx]
         heading_error = wrap_angle(h - math.atan2(t_vec[1], t_vec[0]))
