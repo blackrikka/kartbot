@@ -241,10 +241,12 @@ def run_with_events(env, driver, seed: int = 0) -> dict:
         obs, _, terminated, truncated, info = env.step(action)
         events.extend(info["tech_events"])
     finished = bool(info["finished"])
+    total_len = env.laps * env.track.length
     return {
         "finished": finished,
         "lap_time": float(info["t"]) if finished else None,
         "lap_times": list(info["lap_times"]),
+        "progress_frac": float(min(1.0, max(0.0, info["progress_m"] / total_len))),
         "events": events,
         "countdown_s": float(env.countdown_s),
     }

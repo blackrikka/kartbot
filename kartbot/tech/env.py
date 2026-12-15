@@ -2,7 +2,8 @@
 
 Input: a legacy `Action` (converted by LegacyKeyAdapter, sigma-delta steer) or a `KeyAction`
 (from a KeyDriver). Output observation: TechObservation. Each step returns
-info["tech_events"] (list of TechEvent for that control step) and info["adapter_input"].
+info["tech_events"] (list of TechEvent for that control step), info["tech_state"] (TechState
+after the step, for analysis and video) and info["adapter_input"].
 
 Countdown: with countdown_s > 0 the episode starts at race time -countdown_s and lap time counts
 from GO (race time 0). With countdown_s = 0 the countdown and the start boost are disabled and
@@ -143,6 +144,7 @@ class TechKartEnv(KartEnv):
         n_acc = sum(1 for e in self._events if is_accidental(e)) if self._adapter_used else 0
         self.accidental_tech_count += n_acc
         info["tech_events"] = list(self._events)
+        info["tech_state"] = self._state
         info["adapter_input"] = self._adapter_used
         info["accidental_tech_events"] = n_acc
         return info

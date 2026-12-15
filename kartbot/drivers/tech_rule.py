@@ -81,6 +81,7 @@ class TechRuleDriver(KeyDriver):
         self.heading_max = heading_max
         self.chain_lat_max = chain_lat_max
         self.decisions: Counter = Counter()
+        self.last_label = ""      # label of the most recent scheduler decision (for analysis)
         self.reset()
 
     # ----------------------------------------------------------------- state
@@ -98,11 +99,17 @@ class TechRuleDriver(KeyDriver):
         self._hold_budget = 0
 
     # --------------------------------------------------------------- driving
+    @property
+    def at_boundary(self) -> bool:
+        """True when the next act_keys() call takes a new scheduler decision."""
+        return not self._pending
+
     def act_keys(self, obs: TechObservation) -> KeyAction:
         pp = self._pursuit(obs)
         if not self._pending:
             label, macro = self._decide(obs, pp)
             self.decisions[label] += 1
+            self.last_label = label
             self._pending = list(macro)
         cs = self._pending.pop(0)
         return KeyAction(frames=tuple(self._resolve(t, pp["steer"]) for t in cs))
