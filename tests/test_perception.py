@@ -12,7 +12,7 @@ from matplotlib.path import Path as MplPath
 from kartbot import env as sim_env
 from kartbot.real import perception as P
 from kartbot.tracks import get_track
-from kartbot.types import N_RAYS, RAY_MAX
+from kartbot.types import N_RAYS
 
 PPM = 4.0
 ROAD_RGB = (120, 120, 120)
