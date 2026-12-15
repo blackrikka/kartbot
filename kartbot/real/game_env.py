@@ -30,7 +30,14 @@ from pathlib import Path
 import numpy as np
 
 from kartbot.real.keys import KeyController
-from kartbot.real.perception import PerceptionConfig, estimate_shift, obs_from_frame, road_mask_from_rgb
+from kartbot.real.perception import (
+    PerceptionConfig,
+    estimate_shift,
+    frame_signals,
+    mask_without_marker,
+    obs_from_frame,
+    road_mask_from_rgb,
+)
 from kartbot.types import Action, Driver, Observation
 
 WARNING = (
@@ -129,15 +136,18 @@ class RealGameEnv:
     # ------------------------------------------------------------ env API
     def reset(self, seed: int | None = None) -> tuple[Observation, dict]:
         frame = self._grab()
-        self._prev_mask = road_mask_from_rgb(frame, self.perc.hsv_road_lo, self.perc.hsv_road_hi)
+        mask = road_mask_from_rgb(frame, self.perc.hsv_road_lo, self.perc.hsv_road_hi)
+        self._prev_mask = mask_without_marker(mask, self.perc)
         self._last_t = self._clock()
-        self._last_obs = obs_from_frame(frame, self.perc, speed=0.0, mask=self._prev_mask)
+        self._last_obs = obs_from_frame(frame, self.perc, speed=0.0, mask=mask)
         return self._last_obs, {"killed": self.killed}
 
     def step(self, action: Action) -> tuple[Observation, float, bool, bool, dict]:
         if self.killed:
             self.keys.release_all()
-            return self._last_obs, 0.0, True, False, {"killed": True, "speed_approx": 0.0}
+            return self._last_obs, 0.0, True, False, {"killed": True, "speed_approx": 0.0,
+                                                      "on_road": False, "road_frac": 0.0,
+                                                      "perc_ms": 0.0}
         self.keys.apply(action)
         # hold the frame rate; the sleep is the only timing control
         if self._last_t is not None:
@@ -146,14 +156,19 @@ class RealGameEnv:
         dt = max(1e-3, now - (self._last_t if self._last_t is not None else now))
         self._last_t = now
         frame = self._grab()
+        p0 = time.perf_counter()
         mask = road_mask_from_rgb(frame, self.perc.hsv_road_lo, self.perc.hsv_road_hi)
-        dr, dc = estimate_shift(self._prev_mask, mask)
-        self._prev_mask = mask
+        on_road, road_frac = frame_signals(mask, self.perc)
+        m_no_marker = mask_without_marker(mask, self.perc)
+        dr, dc = estimate_shift(self._prev_mask, m_no_marker)
+        self._prev_mask = m_no_marker
         # approximate: map translation in px / (px per m) / dt. Quantised to 1 px per frame.
         speed = float(np.hypot(dr, dc)) / self.perc.px_per_m / dt
         self._last_obs = obs_from_frame(frame, self.perc, speed=speed, mask=mask)
-        return self._last_obs, 0.0, self.killed, False, {"killed": self.killed,
-                                                         "speed_approx": speed}
+        perc_ms = (time.perf_counter() - p0) * 1e3
+        return self._last_obs, 0.0, self.killed, False, {
+            "killed": self.killed, "speed_approx": speed, "on_road": on_road,
+            "road_frac": road_frac, "perc_ms": perc_ms}
 
     def lap_info(self):
         raise NotImplementedError("the real-game adapter does not observe lap information")

@@ -2,3 +2,9 @@ results/
 __pycache__/
 *.egg-info/
 .pytest_cache/
+
+# real-game adapter run output and personal calibration (never commit)
+runs/
+calib/
+kartbot/real/my_config*.json
+kartbot/real/*.bak-*.json

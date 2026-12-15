@@ -8,16 +8,26 @@
   },
 
   "perception": {
-    "_comment": "hsv: hue in degrees [0,360), saturation and value in [0,1]. Road colour is a placeholder grey. kart_px is the (column, row) of the kart inside the crop. px_per_m is minimap pixels per metre. kart_heading_rad = pi/2 means the minimap rotates so the kart points up.",
+    "_comment": "hsv: hue in degrees [0,360), saturation and value in [0,1]. Road colour is a placeholder grey. kart_px is the (column, row) of the kart inside the crop. px_per_m is minimap pixels per metre. kart_heading_rad = pi/2 means the minimap rotates so the kart points up. kart_marker_radius_px: the kart icon disk, treated as road for rays and ignored for speed. Placeholder: calibrate it.",
     "hsv_road_lo": [0.0, 0.0, 0.25],
     "hsv_road_hi": [360.0, 0.2, 0.8],
     "kart_px": [150.0, 150.0],
     "px_per_m": 4.0,
-    "kart_heading_rad": 1.5707963
+    "kart_heading_rad": 1.5707963,
+    "kart_marker_radius_px": 4.0
+  },
+
+  "watchdog": {
+    "_comment": "no_road_frames: stop after this many consecutive frames that are not on road. min_road_frac: road share of the frame below which the frame counts as no road. stuck_speed_mps / stuck_after_s / grace_s: stop when the speed estimate stays below stuck_speed_mps for stuck_after_s seconds, after the first grace_s seconds. Placeholders.",
+    "no_road_frames": 10,
+    "min_road_frac": 0.02,
+    "stuck_speed_mps": 0.5,
+    "stuck_after_s": 4.0,
+    "grace_s": 5.0
   },
 
   "keys": {
-    "_comment": "backend: dry_run | pydirectinput (Windows) | pynput. keymap maps roles to key names (pynput uses Key.<name> for named keys, e.g. shift, ctrl, left).",
+    "_comment": "backend: dry_run | pydirectinput (Windows) | pynput. keymap maps roles to key names (pynput uses Key.<name> for named keys, e.g. shift, ctrl, left). The dryrun and replay commands always use dry_run.",
     "backend": "dry_run",
     "keymap": {
       "left": "left",

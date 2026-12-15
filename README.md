@@ -6,10 +6,13 @@ run against the real game**.
 
 > ## Real game warning
 >
-> - Automating KartRider online play very likely violates the publisher's terms of service and
->   can get accounts banned. Do not use this code on online play.
+> - Automating KartRider online play very likely violates the publisher's terms of service (ToS)
+>   and can get accounts banned. Do not use this code on online play.
 > - The real-game adapter (`kartbot/real/`) is intended for offline or time-trial use only, and
->   that is still at your own risk.
+>   that is still at your own risk. You run it on your own PC, on your own account, and you
+>   carry the risk.
+> - Only the legacy drivers (`pure_pursuit`, `learned`) can be used with it. The technique
+>   physics in `kartbot/tech/` needs drift and boost state that the screen does not show.
 > - It is screen capture and keyboard output only. It reads no game memory, does not touch the
 >   game process, does not inject input, does not randomise or humanise input timing, and
 >   contains no anti-cheat or detection evasion. None of those features will be added.
@@ -23,7 +26,7 @@ Requires Python 3.11 or newer. Tested with Python 3.13.
 
 ```bash
 pip install -e ".[dev]"          # numpy, matplotlib, pytest
-pytest -q                        # 239 tests, about 20 s
+pytest -q                        # 310 tests, under a minute
 python -m kartbot.benchmark      # all drivers x all tracks -> results/ (about 3 s)
 python -m kartbot.train --quick  # 3-generation smoke test of the learned driver (under 1 s)
 python -m kartbot.train --seed 0 # full training run, about 80 s on 4 cores; writes models/es_policy.npz
@@ -55,8 +58,10 @@ Real-game adapter (UNTESTED against the real game):
   screen minimap (mss)
     -> real/perception.py     road mask -> rays, centreline, lateral -> Observation
     -> Driver.act(obs)        pure_pursuit or learned
+    -> real/session.py        watchdog, action filter, CSV/PNG logging, run_session
     -> real/keys.py           dry_run | pydirectinput | pynput -> keyboard
-  real/game_env.py            RealGameEnv: 3 s countdown, F12 kill switch, --dry-run
+  real/cli.py                 python -m kartbot.real: check, calibrate, dryrun, run, replay
+  real/game_env.py            RealGameEnv (legacy loop): 3 s countdown, F12, --dry-run
 ```
 
 ## The simulator
@@ -317,47 +322,119 @@ unchanged. Full table: `results/tech_countdown0/results_tech.md`.
 
 ## Real-game adapter (UNTESTED against the real game)
 
-`kartbot/real/` has four modules:
+**Nothing in this section has been run against the real game.** The adapter was written and
+tested on a Linux machine with no game, no Windows, and no screen. Its perception was tested on
+synthetic images rasterised from simulated tracks. Every number below is a guess until a
+calibration on the user's own PC says otherwise.
 
-- `perception.py`: pure numpy. `road_mask_from_rgb` (HSV threshold), `rays_from_mask`,
-  `centerline_from_mask`, `lateral_from_mask`, `estimate_shift` (phase correlation, for speed) and
-  `obs_from_frame`. Tested only on synthetic frames. On a simulated oval the rays match
-  `Track.raycast` within 1.5 m at 3 poses (worst case 0.79 m). On the kidney track the worst case is
-  1.30 m, which is close to the limit. The test does not cover kidney.
-- `keys.py`: `KeyController` with backends `dry_run`, `pydirectinput` (Windows) and `pynput`.
-  Steering is time-sliced PWM over a 3-frame window. Throttle above +0.2 holds Up and below -0.2
-  holds Down. Drift is Shift and boost is Ctrl. Every held key is released in `finally` and at exit.
-- `game_env.py`: `RealGameEnv`, which captures the minimap with mss, runs at about 20 Hz, has a
-  3 s countdown and an F12 kill switch, and sends keys. It refuses to send live keys without a
-  working kill switch. `--dry-run` captures and prints the key events without sending any.
-- `config_example.json`: placeholder calibration. Keys starting with `_` are comments.
+What it does: capture a minimap region with `mss`, extract an Observation (road mask, rays,
+centreline, lateral offset), run a driver, and send keyboard keys through the OS keyboard API.
+It reads no game memory, does not touch the game process, injects no input, does not randomise
+or humanise input timing, and contains no anti-cheat or detection evasion. None of those will be
+added.
 
-### Limitations of the real adapter
+### Commands
 
-- **Sim-to-real gap is large.** Simulated observations are exact. Real ones come from noisy
-  pixels, and the speed estimate is quantised to 1 px per frame and approximate.
-- Drift charge and the boost flag are not visible on the minimap. The adapter passes 0 and False,
-  so the learned driver, which takes those inputs, will behave differently than in simulation.
-- Perception assumes a rotating minimap with the kart fixed pointing up. If the minimap does not
-  rotate, the adapter will not work.
+`python -m kartbot.real <command>`
 
-### Calibration steps for `config_example.json`
+| Command | Sends keys? | What it does |
+|---|---|---|
+| `check` | never | OS, Python, imports (mss, pynput, pydirectinput), screen size, Windows DPI scale, 1 s F12 listener self-test, advice. Exit 0 or 1. |
+| `calibrate --image shot.png [--roi x,y,w,h] --kart u,v --width-px N --config c.json` | never | Suggests the road HSV range from a patch just ahead of the kart, sets px_per_m from the road width, writes `calib/calib_<UTC>_overlay.png`, and merges the result into the config after writing a timestamped backup. If `--kart` or `--width-px` is missing, it opens an interactive picker; with no display it stops and asks for the values, so `--no-gui` with `--roi`, `--kart` and `--width-px` is the route without a GUI. `--grab --monitor L,T,W,H` grabs one frame instead of reading a file. |
+| `dryrun --config c.json --driver pure_pursuit --seconds 60` | never (dry_run backend) | Live capture. Prints one line per frame: observation, action, and the keys it WOULD press. Writes `runs/real_<UTC>/`. Warns if the loop is under 18 Hz or p95 latency is over 75 ms. |
+| `run --config c.json --driver pure_pursuit [--steer-only] [--no-drift] --max-seconds 60` | **yes, live** | Prints the warning and asks you to type `yes` (or `--i-understand`). Refuses to start without a working F12 kill switch. 3 s countdown. Stops on F12, on max seconds, on Ctrl+C, on the watchdog (no road, or stuck), and releases every key on every exit. |
+| `replay <png_dir or session_dir> --config c.json --driver pure_pursuit` | never (dry_run backend) | Offline. Feeds saved PNG frames through the same loop with a fake clock at the config rate. Writes a new `runs/replay_<UTC>/`, with overlays. |
 
-1. **Capture region.** Take a screenshot of the game. Set `capture.monitor` (left, top, width,
-   height) to the minimap rectangle in screen pixels.
-2. **Road colour.** Pick the road and background colours from the cropped image, convert them to
-   HSV (hue in degrees, saturation and value in [0, 1]), and set `perception.hsv_road_lo` and
-   `hsv_road_hi`. Check the threshold by saving `road_mask_from_rgb(frame, lo, hi)` as an image and
-   inspecting it.
-3. **Kart position.** Find the kart marker in the crop. Set `perception.kart_px` to its (column, row).
-4. **Scale.** Set `perception.px_per_m`. Measure it from a known in-game distance, such as the
-   track width, in minimap pixels.
-5. **Heading.** Keep `kart_heading_rad` at pi/2 for a rotating minimap with the kart pointing up.
-6. **Key map.** Set `keys.keymap` to the game's bindings. Drift and boost are Shift and Ctrl by default.
-7. **Dry run.** Run `python -m kartbot.real.game_env --config <file> --driver pure_pursuit --dry-run`
-   with the game visible. Check the key events it prints against what the driver should do, and
-   check that the mask and centreline match the road. Stop with F12.
-8. Only after steps 1 to 7 pass, consider a live run. Use offline or time-trial play only.
+Flags worth knowing:
+
+- `--no-drift` is the default: drift and boost are forced off. The adapter cannot see the drift
+  charge, so the drift and boost decisions of the drivers are guesses. `--allow-drift` turns them on.
+- `--steer-only` (for `run`) sends only the steering keys. You hold Up and drift yourself. Only
+  the left and right keys are ever pressed or released by the adapter.
+- `--save-every N` writes `raw/` and `overlay/` PNGs every N frames (default 5, 0 for none).
+
+### Windows setup
+
+Install Python 3.11 or newer from python.org, then, in the repository folder:
+
+```
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+pip install -e ".[dev,real]"
+python -m pytest -q
+python -m kartbot.real check
+```
+
+`pydirectinput` is installed only on Windows by the `real` extra. `run_kartbot.bat` is a menu
+over the same commands (check, calibrate, dryrun, run steer-only). It copies
+`kartbot\real\config_example.json` to `kartbot\real\my_config.json` on first use. Edit that copy;
+the example file stays as it is.
+
+Before you start: set the Windows display scale to 100 %, run the game in windowed or borderless
+mode at 1280x720, keep the minimap at a fixed size and position, and use offline or time-attack
+play only.
+
+### First-test checklist
+
+Do these in order. Stop at the first failure and send back what you have (see "What to send back").
+
+1. `python -m kartbot.real check`. Exit 0 expected. Press F12 during the listener test and confirm
+   it is seen.
+2. Take a screenshot of the game with the minimap visible. Run `calibrate` on it (the GUI asks
+   for the ROI, the kart and the road edges). Open `calib\..._overlay.png`: the road mask must
+   match the road, and the kart marker must sit on the kart. Then grab twice during a turn. If the
+   minimap stays north-up, this adapter cannot work and the rest is moot.
+3. `dryrun --seconds 60` while you drive by hand (no keys are sent). Check that `on_road` is 1,
+   `rf` (road_frac) is sensible, the rays look right, and the loop rate is at least 18 Hz.
+4. `replay` the dryrun session directory. The output should match step 3 frame for frame.
+5. `run --steer-only --no-drift --max-seconds 20`, with you holding Up in the game. The bot should
+   steer only, and F12 should stop it at once. Check that no key is stuck after the run.
+6. Only then consider a full `run` (offline, time attack). Keep F12 in reach.
+
+### Troubleshooting
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| All rays 0, `on_road` 0 | kart_px is wrong, or the kart is not on the road in the frame | Check the kart magenta circle in overlay panel 1; rerun calibrate. |
+| Road mask all white or all black | HSV range wrong | Compare the suggested range with panel 2; set `--hsv-lo/--hsv-hi` by hand. |
+| Mask shifted from the road on screen | Windows scale is not 100 %, or the capture monitor is wrong | Set the display scale to 100 %, rerun `check`, recapture the monitor box. |
+| Loop under 18 Hz, or p95 over 75 ms | Perception cost on this PC | Close other apps, shrink the crop, note the numbers in the report. |
+| Keys ignored by the game | The game does not accept the events, or the game window is not focused | Focus the game window. Try one key on its own. For arrows, check NumLock. |
+| Stops with `no_road` at once | The on-road ring is grass: marker radius too small, or wrong kart_px | Check the cyan ring in panel 1; raise `kart_marker_radius_px`. |
+| Stops with `stuck` | Speed estimate is 0 (quantised or failed shift) | Check `speed` in the dryrun output. Do not drive blind; fix the scale first. |
+| `run` refuses: kill switch | pynput missing, or the F12 listener did not start | `pip install -e ".[real]"`, then rerun `check`. |
+| Steering always to one side | Steering sign or heading wrong | Check `heading_error` and `steer` in the dryrun output. Positive steer = left. |
+
+### What to send back
+
+For a test report, send these from `runs\real_<UTC>\` and `calib\`: `meta.json`, `frames.csv`,
+about 10 `raw/` PNGs with their `overlay/` PNGs, the calibration overlay, the console output of
+`check` and `dryrun`, and `kartbot\real\my_config.json` with its `.bak-` file.
+
+### Unverified (the list to test first)
+
+- Minimap colours, layout and transparency (it may be semi-transparent over the 3D scene).
+- The rotation convention: a rotating minimap with the kart pointing up (`kart_heading_rad = pi/2`).
+  A north-up minimap breaks the adapter.
+- Speed. Phase correlation gives whole pixels per frame, and it does not model rotation. At 20 Hz
+  and 4 px/m one pixel per frame is 5 m/s, so the speed estimate moves in steps of about 5 m/s.
+- The kart marker radius (default 4 px is a guess) and the on-road ring.
+- The watchdog thresholds (no_road 10 frames, stuck 4 s after a 5 s grace).
+- Drift charge and boost are not visible on the minimap, and are off by default.
+- Key timing and steering PWM at real frame rates, including whether the game sees
+  pydirectinput events, arrow key scancodes and NumLock.
+- DPI handling on the user's display, and whether the F12 listener works while the game has focus.
+- Latency on the user's PC (the dryrun prints it; the number is not known).
+
+### Limitations
+
+- The sim-to-real gap is large. Simulated observations are exact; real ones come from noisy
+  pixels and approximate speed.
+- The driver policies were trained on simulated physics, with drift and boost in the observation.
+  Here both are passed as 0 and False, so the learned driver behaves differently than in simulation.
+- Calibration steps for the placeholder `config_example.json` are the `calibrate` command above.
+  The manual route is to set `capture.monitor`, `perception.hsv_road_lo/hi`, `kart_px`,
+  `px_per_m` and `keys.keymap` by hand, then check with `dryrun` and `replay`.
 
 ## Layout
 
@@ -369,7 +446,9 @@ kartbot/
   tech/     keys.py  params.py  physics.py  env.py  observation.py  macros.py  stats.py  video.py
   drivers/  tech_rule.py  tech_option.py   (option policy and raw-key ablation)
   train_tech.py                   ES trainer for the tech physics (options or keys)
-  real/     perception.py  keys.py  game_env.py  config_example.json   (UNTESTED)
+  real/     perception.py  keys.py  session.py  calibrate.py  overlay.py  checks.py
+            cli.py  __main__.py  game_env.py  config_example.json          (UNTESTED)
+run_kartbot.bat                   Windows menu for the real-game adapter (UNTESTED)
 models/es_policy.npz     committed trained weights
 models/es_tech_*.npz     tech-physics policies (options, keys, options warm start)
 media/                   driving videos (tech_*.mp4 from kartbot.tech.video)
