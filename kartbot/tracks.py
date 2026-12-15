@@ -1,6 +1,14 @@
-"""Track registry. TRAIN_TRACKS are used for training; HELDOUT_TRACKS only for evaluation."""
+"""Track registry. TRAIN_TRACKS are used for training; HELDOUT_TRACKS only for evaluation.
+
+Imported maps live as kartbot/maps/NAME.json (format "kartbot-track/1", written by
+kartbot.import_map). get_track(name) checks the built-ins first, then MAPS_DIR.
+"""
 
 from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
 
 import numpy as np
 
@@ -9,6 +17,10 @@ from kartbot.track import Track
 TRAIN_TRACKS = ["oval", "kidney", "chicane"]
 HELDOUT_TRACKS = ["hairpin", "snake"]
 ALL_TRACKS = TRAIN_TRACKS + HELDOUT_TRACKS
+
+MAPS_DIR = Path(__file__).resolve().parent / "maps"
+MAP_FORMAT = "kartbot-track/1"
+_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 _N_SAMPLES = 240
 
@@ -68,10 +80,71 @@ _SPECS = {
 }
 
 
-def get_track(name: str) -> Track:
-    if name not in _SPECS:
-        raise KeyError(f"unknown track {name!r}; known: {ALL_TRACKS}")
-    make_pts, pads = _SPECS[name]
-    track = Track(name=name, control_points=make_pts())
-    track.boost_pads = [(a * track.length, b * track.length) for a, b in pads]
+def map_tracks() -> list[str]:
+    """Sorted names of imported maps (JSON stems in MAPS_DIR). Scanned on each call."""
+    if not MAPS_DIR.is_dir():
+        return []
+    return sorted(p.stem for p in MAPS_DIR.glob("*.json") if _NAME_RE.match(p.stem))
+
+
+def load_track_json(path) -> Track:
+    """Build a Track from an imported map file. Boost pads are stored as arc fractions."""
+    path = Path(path)
+    data = json.loads(path.read_text())
+    if data.get("format") != MAP_FORMAT:
+        raise ValueError(f"{path}: expected format {MAP_FORMAT!r}, got {data.get('format')!r}")
+    cp = np.asarray(data["control_points"], dtype=float)
+    track = Track(name=path.stem, control_points=cp, width=float(data["width"]))
+    track.boost_pads = [(float(a) * track.length, float(b) * track.length)
+                        for a, b in data.get("boost_pads_frac", [])]
     return track
+
+
+def get_track(name: str) -> Track:
+    if name in _SPECS:
+        make_pts, pads = _SPECS[name]
+        track = Track(name=name, control_points=make_pts())
+        track.boost_pads = [(a * track.length, b * track.length) for a, b in pads]
+        return track
+    if _NAME_RE.match(name) and (MAPS_DIR / f"{name}.json").is_file():
+        return load_track_json(MAPS_DIR / f"{name}.json")
+    raise KeyError(f"unknown track {name!r}; built-in: {ALL_TRACKS}; "
+                   f"imported maps in {MAPS_DIR}: {map_tracks()}")
+
+
+_SPEC_GROUPS = {
+    "default": lambda: list(ALL_TRACKS),
+    "all5": lambda: list(ALL_TRACKS),
+    "train": lambda: list(TRAIN_TRACKS),
+    "heldout": lambda: list(HELDOUT_TRACKS),
+    "maps": lambda: _need_maps(),
+    "everything": lambda: list(ALL_TRACKS) + [m for m in map_tracks() if m not in ALL_TRACKS],
+}
+
+
+def _need_maps() -> list[str]:
+    names = map_tracks()
+    if not names:
+        raise ValueError(f"no imported maps found in {MAPS_DIR}")
+    return names
+
+
+def resolve_tracks(spec: str) -> list[str]:
+    """Track names for a CLI spec: a group (default, all5, train, heldout, maps, everything)
+    or a comma-separated list of built-in or imported names."""
+    spec = (spec or "").strip()
+    if spec in _SPEC_GROUPS:
+        return _SPEC_GROUPS[spec]()
+    names = [s.strip() for s in spec.split(",") if s.strip()]
+    if not names:
+        raise ValueError("empty track spec")
+    known = set(ALL_TRACKS) | set(map_tracks())
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise KeyError(f"unknown track(s) {unknown}; known: {sorted(known)}; groups: "
+                       f"{sorted(_SPEC_GROUPS)}")
+    out: list[str] = []
+    for n in names:
+        if n not in out:
+            out.append(n)
+    return out
