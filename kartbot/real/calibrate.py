@@ -42,6 +42,20 @@ class GuiUnavailable(RuntimeError):
 
 
 # ------------------------------------------------------------- suggestions
+def _range_from_selection(img: np.ndarray, sel: np.ndarray, margin) -> tuple[tuple, tuple]:
+    """5th-95th percentile HSV range of the selected pixels, widened by margin (hue wraps at 360)."""
+    hue, sat, val = rgb_to_hsv(img)
+    h, s, v = hue[sel], sat[sel], val[sel]
+    mh, ms, mv = margin
+    p = lambda x: (float(np.percentile(x, 5)), float(np.percentile(x, 95)))  # noqa: E731
+    h5, h95 = p(h)
+    s5, s95 = p(s)
+    v5, v95 = p(v)
+    lo = ((h5 - mh) % 360.0, max(0.0, s5 - ms), max(0.0, v5 - mv))
+    hi = ((h95 + mh) % 360.0, min(1.0, s95 + ms), min(1.0, v95 + mv))
+    return tuple(round(x, 4) for x in lo), tuple(round(x, 4) for x in hi)
+
+
 def suggest_hsv(frame: np.ndarray, kart_px, px_per_m: float, heading_rad: float = math.pi / 2,
                 ahead_m: float = PATCH_AHEAD_M, half_m: float = PATCH_HALF_M,
                 margin=HSV_MARGIN) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -59,16 +73,26 @@ def suggest_hsv(frame: np.ndarray, kart_px, px_per_m: float, heading_rad: float 
     sel = ((cols + 0.5 - centre[0]) ** 2 + (rows + 0.5 - centre[1]) ** 2) <= half * half
     if not sel.any():
         raise ValueError("the patch ahead of the kart is outside the image; check --kart")
-    hue, sat, val = rgb_to_hsv(img)
-    h, s, v = hue[sel], sat[sel], val[sel]
-    mh, ms, mv = margin
-    p = lambda x: (float(np.percentile(x, 5)), float(np.percentile(x, 95)))  # noqa: E731
-    h5, h95 = p(h)
-    s5, s95 = p(s)
-    v5, v95 = p(v)
-    lo = ((h5 - mh) % 360.0, max(0.0, s5 - ms), max(0.0, v5 - mv))
-    hi = ((h95 + mh) % 360.0, min(1.0, s95 + ms), min(1.0, v95 + mv))
-    return tuple(round(x, 4) for x in lo), tuple(round(x, 4) for x in hi)
+    return _range_from_selection(img, sel, margin)
+
+
+ICON_PATCH_RADIUS_PX = 3.0    # disk around a static-minimap kart icon
+
+
+def suggest_icon_hsv(frame: np.ndarray, icon_uv, radius_px: float = ICON_PATCH_RADIUS_PX,
+                     margin=HSV_MARGIN) -> tuple[tuple, tuple]:
+    """Suggest (icon_hsv_lo, icon_hsv_hi) from a small disk centred on the kart icon (u, v).
+
+    Same percentile method as suggest_hsv. Caveat: a red icon sits at the hue wrap, and the
+    percentile range does not wrap, so pick the range by eye in that case (see the README).
+    """
+    img = np.asarray(frame, dtype=np.uint8)
+    H, W = img.shape[:2]
+    rows, cols = np.mgrid[0:H, 0:W]
+    sel = ((cols + 0.5 - icon_uv[0]) ** 2 + (rows + 0.5 - icon_uv[1]) ** 2) <= radius_px ** 2
+    if not sel.any():
+        raise ValueError("the icon disk is outside the image; check --icon")
+    return _range_from_selection(img, sel, margin)
 
 
 def px_per_m_from_width(width_px: float, track_width_m: float = DEFAULT_TRACK_WIDTH_M) -> float:

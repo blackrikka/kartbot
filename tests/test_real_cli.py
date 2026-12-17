@@ -181,3 +181,88 @@ def test_dryrun_builds_only_dry_key_controllers(oval_setup, monkeypatch, tmp_pat
                      "--save-every", "0", "--out-dir", str(tmp_path / "runs")])
     assert code == 0
     assert seen == ["dry_run"]
+
+
+# ------------------------------------------------------------ record mode
+def test_record_help_lists_the_command():
+    res = subprocess.run([PY, "-m", "kartbot.real", "record", "--help"], cwd=REPO,
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert "--laps" in res.stdout and "--debug-frames" in res.stdout
+
+
+def test_record_refuses_without_mss_and_builds_no_key_controller(oval_setup, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise AssertionError("record must not build a key controller")
+    monkeypatch.setattr(K.KeyController, "__init__", boom)
+    monkeypatch.setattr(K, "_make_backend", boom)
+    out_dir = oval_setup["tmp"] / "runs"
+    code = cli.main(["record", "--config", str(oval_setup["cfg"]), "--out-dir", str(out_dir)])
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "Nothing was started" in out
+    assert not out_dir.exists()
+
+
+def test_record_refuses_without_pynput(oval_setup, monkeypatch, capsys):
+    from kartbot.real import checks
+    monkeypatch.setattr(cli, "_need_mss", lambda: True)
+    monkeypatch.setattr(checks, "_has", lambda mod: mod != "pynput")
+    out_dir = oval_setup["tmp"] / "runs"
+    code = cli.main(["record", "--config", str(oval_setup["cfg"]), "--out-dir", str(out_dir)])
+    assert code == 2
+    assert "pynput" in capsys.readouterr().out
+    assert not out_dir.exists()
+
+
+def test_record_refuses_static_mode_without_icon_hsv(oval_setup, monkeypatch, capsys):
+    from kartbot.real import checks
+    monkeypatch.setattr(cli, "_need_mss", lambda: True)
+    monkeypatch.setattr(checks, "_has", lambda mod: True)
+    cfg = json.loads(oval_setup["cfg"].read_text())
+    cfg["record"] = {"minimap_mode": "static"}
+    oval_setup["cfg"].write_text(json.dumps(cfg))
+    out_dir = oval_setup["tmp"] / "runs"
+    code = cli.main(["record", "--config", str(oval_setup["cfg"]), "--out-dir", str(out_dir)])
+    assert code == 2
+    assert "icon_hsv" in capsys.readouterr().out
+    assert not out_dir.exists()
+
+
+def test_record_rejects_bad_laps_and_long_note(oval_setup, monkeypatch, capsys):
+    from kartbot.real import checks
+    monkeypatch.setattr(cli, "_need_mss", lambda: True)
+    monkeypatch.setattr(checks, "_has", lambda mod: True)
+    code = cli.main(["record", "--config", str(oval_setup["cfg"]), "--laps", "0"])
+    assert code == 2
+    code = cli.main(["record", "--config", str(oval_setup["cfg"]), "--note", "x" * 201])
+    assert code == 2
+
+
+def test_calibrate_static_writes_icon_hsv_and_mode(oval_setup, monkeypatch):
+    png = oval_setup["tmp"] / "shot.png"
+    imsave(png, oval_setup["img"])
+    ox, oy = float(oval_setup["origin"][0]), float(oval_setup["origin"][1])
+    code = cli.main(["calibrate", "--image", str(png), "--kart", f"{ox},{oy}", "--width-px", "10",
+                     "--no-gui", "--minimap-mode", "static", "--icon", f"{ox},{oy}",
+                     "--config", str(oval_setup["cfg"]), "--out-dir", str(oval_setup["tmp"])])
+    assert code == 0
+    rec = json.loads(oval_setup["cfg"].read_text())["record"]
+    assert rec["minimap_mode"] == "static"
+    assert len(rec["icon_hsv_lo"]) == 3 and len(rec["icon_hsv_hi"]) == 3
+
+
+def test_calibrate_static_without_icon_refuses(oval_setup, capsys):
+    png = oval_setup["tmp"] / "shot.png"
+    imsave(png, oval_setup["img"])
+    code = cli.main(["calibrate", "--image", str(png), "--kart", "10,10", "--width-px", "10",
+                     "--no-gui", "--minimap-mode", "static", "--out-dir", str(oval_setup["tmp"])])
+    assert code == 2
+    assert "--icon" in capsys.readouterr().out
+
+
+def test_config_example_has_a_valid_record_section():
+    cfg = json.loads(CONFIG.read_text())
+    from kartbot.real.record import RecordConfig
+    rec = RecordConfig.from_dict(cfg["record"])
+    assert rec.minimap_mode == "rotating" and rec.mark_key == "f9" and rec.stop_key == "f12"

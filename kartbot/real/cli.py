@@ -5,8 +5,10 @@
     python -m kartbot.real dryrun --config c.json --driver pure_pursuit [--seconds 60]
     python -m kartbot.real run --config c.json --driver pure_pursuit --steer-only --max-seconds 20
     python -m kartbot.real replay <session_dir | png_dir> --config c.json --driver pure_pursuit
+    python -m kartbot.real record --config c.json [--map village_elevated_rush] [--laps 2]
 
-Only `run` can send keys, and only after the typed "yes" (or --i-understand), a working F12
+Only `run` can send keys. `record` sends NO keys: it logs the minimap and your presses of the
+configured game keys plus F9 and F12 (see kartbot/real/record.py), and only after the typed "yes" (or --i-understand), a working F12
 kill switch and a 3 s countdown. `dryrun` and `replay` use the dry_run backend. Screen capture
 and keyboard output only. No game memory, no process access, no input injection, no
 randomised or humanised input timing, no anti-cheat evasion. Automating online play likely
@@ -21,6 +23,7 @@ import json
 import platform
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,9 +31,19 @@ import numpy as np
 from kartbot.real import calibrate as C
 from kartbot.real.checks import run_checks
 from kartbot.real.game_env import _make_driver, load_config
-from kartbot.real.keys import ROLES, STEER_ONLY_ROLES, KeyController
+from kartbot.real.keys import DEFAULT_KEYMAP, ROLES, STEER_ONLY_ROLES, KeyController
 from kartbot.real.overlay import render_overlay
 from kartbot.real.perception import PerceptionConfig
+from kartbot.real.record import (
+    PROTOCOL_TEXT,
+    PynputKeySource,
+    RecordConfig,
+    RecordLogger,
+    build_meta,
+    now_stamp,
+    record_banner,
+    run_record,
+)
 from kartbot.real.session import (
     ActionFilter,
     KillSwitch,
@@ -156,6 +169,12 @@ def cmd_calibrate(args) -> int:
     if kart is None:
         print("no kart position: pass --kart u,v in ROI crop coordinates")
         return 2
+    icon = None
+    if args.minimap_mode == "static":
+        if not args.icon:
+            print("static minimap: pass --icon u,v (kart icon, ROI crop coordinates)")
+            return 2
+        icon = C.parse_uv(args.icon)
     if width_px is None and args.known_length_px is None:
         print("no scale: pass --width-px (road width in pixels) or --known-length-px and "
               "--known-length-m")
@@ -170,6 +189,17 @@ def cmd_calibrate(args) -> int:
         extra = {"capture": {"monitor": {"left": grab_monitor["left"] + x,
                                          "top": grab_monitor["top"] + y,
                                          "width": w, "height": h}}}
+    record_section = {"minimap_mode": args.minimap_mode}
+    if icon is not None:
+        crop = img if roi is None else img[roi[1]:roi[1] + roi[3], roi[0]:roi[0] + roi[2]]
+        try:
+            lo, hi = C.suggest_icon_hsv(crop, icon)
+        except ValueError as exc:
+            print(str(exc))
+            return 2
+        record_section.update({"icon_hsv_lo": list(lo), "icon_hsv_hi": list(hi)})
+        print(f"icon hsv suggested from a 3 px disk: lo {list(lo)} hi {list(hi)}")
+    extra = {**(extra or {}), "record": record_section}
     res = C.calibrate_no_gui(img, kart_px=kart, width_px=width_px,
                              track_width_m=args.track_width_m,
                              known_length_px=args.known_length_px,
@@ -182,6 +212,60 @@ def cmd_calibrate(args) -> int:
     print(f"assumption: {res['assumption']}")
     print("Check the overlay: the road mask must match the road, and the kart marker must sit on the kart.")
     print("Then grab twice during a turn and compare: if the minimap stays north-up, this adapter cannot work.")
+    return 0
+
+
+def cmd_record(args) -> int:
+    """Record mode. Sends NO keys: no key backend is built. The pynput listener is passive."""
+    from kartbot.real.checks import _has
+    if not _need_mss():
+        return 2
+    if not _has("pynput"):
+        print("record needs pynput for F9/F12 and the game keys: pip install -e \".[real]\". "
+              "Nothing was started.")
+        return 2
+    if args.laps is not None and args.laps < 1:
+        print("--laps must be at least 1")
+        return 2
+    if args.note and len(args.note) > 200:
+        print("--note is limited to 200 characters")
+        return 2
+    cfg = load_config(args.config)
+    try:
+        rec = RecordConfig.from_dict(cfg.get("record"))
+    except ValueError as exc:
+        print(f"record config: {exc}. Nothing was started.")
+        return 2
+    perc = PerceptionConfig.from_dict(cfg["perception"])
+    keymap = dict(DEFAULT_KEYMAP)
+    keymap.update(cfg.get("keys", {}).get("keymap", {}))
+    print(BANNER)
+    print(record_banner(keymap))
+    print(PROTOCOL_TEXT)
+    run_dir = Path(args.out_dir) / f"record_{now_stamp()}"
+    meta = build_meta(rec=rec, perc=perc, cfg=cfg, keymap=keymap, map_name=args.map,
+                      laps=args.laps, note=args.note or "", debug_frames=args.debug_frames,
+                      argv=sys.argv, screen=_screen_info())
+    logger = RecordLogger(run_dir, meta, debug_frames=args.debug_frames)
+    source = MssSource(cfg["capture"]["monitor"])
+    key_source = PynputKeySource(keymap, mark_key=rec.mark_key, stop_key=rec.stop_key,
+                                 clock=time.perf_counter)
+    print(f"session dir: {run_dir}; starting in {args.countdown:g} s. F9 = lap mark, F12 = stop.")
+    summary = run_record(grab=source, key_source=key_source, perc=perc, rec=rec, logger=logger,
+                         clock=time.perf_counter, sleep=time.sleep,
+                         max_seconds=args.max_seconds, laps=args.laps,
+                         countdown_s=args.countdown, debug_frames=args.debug_frames, out=print)
+    loop = summary["loop"]
+    if loop["n"]:
+        print(f"frames {summary['n_frames']}, loop {loop['hz']:.1f} Hz, p95 {loop['p95_ms']:.1f} ms, "
+              f"marks {summary['n_marks']}")
+    if summary["key_events"] == 0:
+        print("WARNING: 0 key events were seen. The listener may not receive keys while the "
+              "game has focus (try the same privilege level as the game).")
+    print(f"stopped: {summary['stop_reason']}. NO keys were sent.")
+    print(f"session dir: {summary['dir']}")
+    print("send meta.json, frames.csv, events.csv (zip the folder). "
+          "Do NOT send debug/ unless you want to.")
     return 0
 
 
@@ -352,6 +436,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hsv-hi", help="H,S,V upper bound (overrides the suggestion)")
     p.add_argument("--heading-rad", type=float, default=float(np.pi / 2),
                    help="kart heading in the frame; pi/2 = kart points up")
+    p.add_argument("--minimap-mode", choices=["rotating", "static"], default="rotating",
+                   help="rotating: the outline turns around the kart; static: a dot moves on a "
+                        "fixed outline (needs --icon)")
+    p.add_argument("--icon", help="u,v kart icon in ROI crop coordinates (static mode)")
     p.add_argument("--config", help="merge the result into this config (backup written first)")
     p.add_argument("--out-dir", default="calib")
     p.add_argument("--no-gui", action="store_true", help="never open the interactive picker")
@@ -380,6 +468,18 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--i-understand", action="store_true",
                            help="skip the typed 'yes' prompt")
         p.set_defaults(func=fn)
+
+    p = sub.add_parser("record", help="you drive; sends NO keys; logs minimap and your presses")
+    p.add_argument("--config", required=True)
+    p.add_argument("--map", default="village_elevated_rush", help="map name (recorded in meta)")
+    p.add_argument("--laps", type=int, help="auto-stop 2 s after the (laps+1)-th F9 mark")
+    p.add_argument("--max-seconds", type=float, default=300.0)
+    p.add_argument("--countdown", type=float, default=3.0, help="seconds before logging starts")
+    p.add_argument("--note", help="free text, <= 200 characters")
+    p.add_argument("--debug-frames", type=int, default=0,
+                   help="save the first N minimap frames, downscaled to <= 160 px (default 0)")
+    p.add_argument("--out-dir", default=RUNS_DIR)
+    p.set_defaults(func=cmd_record)
 
     p = sub.add_parser("replay", help="offline: replay PNG frames through the same loop")
     p.add_argument("source", help="a directory of PNG frames, or a session dir (uses raw/)")

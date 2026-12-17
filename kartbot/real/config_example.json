@@ -45,5 +45,22 @@
     "hz": 20.0,
     "countdown_s": 3,
     "kill_key": "f12"
+  },
+
+  "record": {
+    "_comment": "Record mode only (python -m kartbot.real record). Sends NO keys. minimap_mode: 'rotating' if the track outline turns around a fixed kart icon, 'static' if a dot moves on a fixed outline. static needs icon_hsv_lo / icon_hsv_hi (run calibrate --minimap-mode static --icon u,v). hz: target loop rate. mark_key / stop_key: F9 lap mark, F12 stop. ego_downsample: 2 (use 3 if the loop is below 15 Hz). rot_search_deg / rot_step_deg: angle search around the previous angle. keyframe_max_rot_deg / keyframe_max_shift_frac: when to take a new keyframe. min_conf: frames below this are marked invalid and the pose is predicted. Placeholders: calibrate them.",
+    "minimap_mode": "rotating",
+    "hz": 20.0,
+    "mark_key": "f9",
+    "stop_key": "f12",
+    "ego_downsample": 2,
+    "rot_search_deg": 6.0,
+    "rot_step_deg": 1.0,
+    "keyframe_max_rot_deg": 10.0,
+    "keyframe_max_shift_frac": 0.2,
+    "min_conf": 0.3,
+    "icon_hsv_lo": null,
+    "icon_hsv_hi": null,
+    "icon_min_px": 4
   }
 }

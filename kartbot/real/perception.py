@@ -169,12 +169,12 @@ def _edges_at_kart_point(mask, origin_px, heading_rad, px_per_m, pos_k, normal_k
     return float(d[0]), float(d[1])
 
 
-def estimate_shift(prev: np.ndarray, cur: np.ndarray) -> tuple[float, float]:
-    """Integer translation (drow, dcol) such that cur ~ roll(prev, (drow, dcol)).
+def cross_power(prev: np.ndarray, cur: np.ndarray, whiten: bool = True) -> np.ndarray:
+    """Hann-windowed cross-power spectrum fb * conj(fa) of two equal-shape arrays.
 
-    Phase correlation on a Hann-windowed pair of 2-D arrays (e.g. road masks or greyscale).
-    Used for speed: the map translation per frame, divided by px_per_m and dt, is an
-    approximate speed. Rotation of the minimap is not modelled.
+    whiten=True divides by |.| (phase correlation): its inverse FFT is the phase-correlation
+    surface and its phase carries the sub-pixel shift. whiten=False keeps the amplitude
+    (plain windowed cross-correlation), which is a sharper matched filter for angle search.
     """
     a = np.asarray(prev, dtype=float)
     b = np.asarray(cur, dtype=float)
@@ -184,15 +184,42 @@ def estimate_shift(prev: np.ndarray, cur: np.ndarray) -> tuple[float, float]:
     fa = np.fft.fft2((a - a.mean()) * win)
     fb = np.fft.fft2((b - b.mean()) * win)
     cross = fb * np.conj(fa)
-    cross /= np.maximum(np.abs(cross), 1e-12)
+    if not whiten:
+        return cross
+    return cross / np.maximum(np.abs(cross), 1e-12)
+
+
+def corr_from_power(cross: np.ndarray):
+    """(peak, dr, dc, corr) from a cross-power spectrum (see cross_power)."""
     corr = np.fft.ifft2(cross).real
-    r, c = np.unravel_index(int(np.argmax(corr)), corr.shape)
+    flat = int(np.argmax(corr))
+    r, c = np.unravel_index(flat, corr.shape)
     h, w = corr.shape
     if r > h // 2:
         r -= h
     if c > w // 2:
         c -= w
-    return float(r), float(c)
+    return float(corr.flat[flat]), float(r), float(c), corr
+
+
+def phase_corr(prev: np.ndarray, cur: np.ndarray):
+    """Hann-windowed phase correlation of two equal-shape 2-D arrays.
+
+    Returns (peak, dr, dc, corr): peak = the correlation maximum, (dr, dc) = the integer
+    wrapped shift (cur ~ roll(prev, (dr, dc))), corr = the full correlation surface.
+    """
+    return corr_from_power(cross_power(prev, cur))
+
+
+def estimate_shift(prev: np.ndarray, cur: np.ndarray) -> tuple[float, float]:
+    """Integer translation (drow, dcol) such that cur ~ roll(prev, (drow, dcol)).
+
+    Phase correlation on a Hann-windowed pair of 2-D arrays (e.g. road masks or greyscale).
+    Used for speed: the map translation per frame, divided by px_per_m and dt, is an
+    approximate speed. Rotation of the minimap is not modelled.
+    """
+    _, dr, dc, _ = phase_corr(prev, cur)
+    return dr, dc
 
 
 # ------------------------------------------------------------ observation

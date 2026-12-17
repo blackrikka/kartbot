@@ -5,6 +5,6 @@ __pycache__/
 
 # real-game adapter run output and personal calibration (never commit)
 runs/
-calib/
+/calib/
 kartbot/real/my_config*.json
 kartbot/real/*.bak-*.json
