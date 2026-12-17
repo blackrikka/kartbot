@@ -66,7 +66,12 @@ POS_NOISE_PX = 0.15
 ANGLE_NOISE_DEG = 0.3
 WIDTH_NOISE_PX = 0.5
 LAT_NOISE_PX = 0.3
-LAUNCH_S = 2.0
+LAUNCH_S = 2.0                 # Up only from standstill on the start straight (S3 value)
+DRIFT_WINDOWS = 12             # protocol drift windows per run (charge: 0.42 per 0.6 s window)
+STEER_EVERY_S = 4.0            # protocol full-steer windows are spaced this far apart
+DRIFT_FULL_WINDOWS = 6         # of those, the ones holding full steer (drift yaw ratio)
+DRIFT_WIN_S = 0.6
+DRIFT_EVERY_S = 3.0
 ALIGN_HEADING_RAD = 0.05
 ALIGN_LAT = 0.15      # fraction of the half width
 PLATEAU_MIN_S = 3.5
@@ -152,7 +157,10 @@ class ProtocolDriver:
     def reset(self) -> None:
         self._steer_win = None      # (until_t, sign)
         self._drift_win = None      # until_t
+        self._drift_full = False    # current window holds full steer
+        self._drift_full_done = 0
         self._steer_done = 0
+        self._next_steer_t = 4.0
         self._drift_done = 0
         self._next_drift_t = 3.0
         self._straight_since = None
@@ -168,9 +176,13 @@ class ProtocolDriver:
         L = self.track.length
         aligned = abs(obs.heading_error) < ALIGN_HEADING_RAD and abs(obs.lateral_offset) < ALIGN_LAT
         on_straight = self.straight is not None and _in_window(s, self.straight, L)
+        # Hysteresis: once on the plateau, a brief heading excursion does not hand steering back
+        # to pure pursuit (that made the plateau flicker and reset the boost timer in S3).
+        held_ok = (self._straight_since is not None and abs(obs.heading_error) < 2 * ALIGN_HEADING_RAD
+                   and abs(obs.lateral_offset) < ALIGN_LAT * 1.5)
         if t < LAUNCH_S and aligned:
             return 0.0, 1.0, False, False, "launch"
-        if on_straight and aligned:
+        if on_straight and (aligned or held_ok):
             if self._straight_since is None:
                 self._straight_since = t
             on_for = t - self._straight_since
@@ -180,19 +192,36 @@ class ProtocolDriver:
         if not self.protocol:
             return base.steer, base.throttle, base.drift, base.boost, "pp"
         # protocol extras off the straight
+        if self._steer_win is not None and t >= self._steer_win[0]:
+            self._steer_win = None
+        if self._drift_win is not None and t >= self._drift_win:
+            self._drift_win = None
         if self._steer_win is not None and t < self._steer_win[0]:
             return float(self._steer_win[1]), base.throttle, False, False, "full_steer"
-        if self._steer_win is None and self._steer_done < 4 and abs(base.steer) > 0.3 and t > 4.0:
-            self._steer_win = (t + 1.2, math.copysign(1.0, base.steer))
+        if (self._steer_win is None and self._steer_done < 4 and abs(base.steer) > 0.3
+                and t >= self._next_steer_t):
+            self._next_steer_t = t + STEER_EVERY_S
+            self._steer_win = (t + 1.5, math.copysign(1.0, base.steer))
             self._steer_done += 1
             return float(self._steer_win[1]), base.throttle, False, False, "full_steer"
+        # Drift windows only in a real corner. Two windows hold full steer (drift yaw ratio needs
+        # one arrow held; they run only when pure pursuit is already saturated). The others keep
+        # pure pursuit steering and only build drift charge. Forced full steer in every window
+        # spun the kart and the lap heading then did not close.
         if self._drift_win is not None and t < self._drift_win:
+            if self._drift_full:
+                sd = math.copysign(1.0, base.steer) if abs(base.steer) > 0.2 else 0.0
+                return sd, base.throttle, True, False, "drift"
             return base.steer, base.throttle, True, False, "drift"
-        if (self._drift_win is None and self._drift_done < 6 and t >= self._next_drift_t
-                and obs.speed > 15.0):
-            self._drift_win = t + 0.8
+        if (self._drift_win is None and self._drift_done < DRIFT_WINDOWS and t >= self._next_drift_t
+                and obs.speed > 15.0 and abs(base.steer) > 0.5):
+            self._drift_win = t + DRIFT_WIN_S
             self._drift_done += 1
-            self._next_drift_t = t + 5.0
+            self._next_drift_t = t + DRIFT_EVERY_S
+            self._drift_full = bool(self._drift_full_done < DRIFT_FULL_WINDOWS and abs(base.steer) > 0.5)
+            if self._drift_full:
+                self._drift_full_done += 1
+                return float(math.copysign(1.0, base.steer)), base.throttle, True, False, "drift"
             return base.steer, base.throttle, True, False, "drift"
         return base.steer, base.throttle, False, False, "pp"
 
@@ -246,6 +275,21 @@ def simulate(track, laps: int, protocol: bool, seed: int) -> dict:
                 break
         if done or trunc:
             break
+    # After the finish the sim stops. A human presses the final F9 a little later, and the log
+    # must still cover that mark plus the stop delay. Pad with a stationary kart and no keys.
+    pad_steps = int(math.ceil((LAPS_STOP_DELAY_S + MARK_DELAY_RANGE[1] + 0.5) / DT))
+    if done or trunc:
+        for _ in range(pad_steps):
+            for k, v in (("x", ctl["x"][-1]), ("y", ctl["y"][-1]), ("heading", ctl["heading"][-1]),
+                         ("speed", 0.0), ("lat", ctl["lat"][-1]), ("s", ctl["s"][-1])):
+                ctl[k].append(v)
+            ctl["tag"].append("finish_pad")
+            for j in range(SUBSTEPS):
+                sub["t"].append(float(env._t) + j * DT / SUBSTEPS)
+                sub["steer"].append(0.0)
+                sub["thr"].append(0.0)
+                sub["drift"].append(False)
+                sub["boost"].append(False)
     out = {k: np.asarray(v) for k, v in ctl.items() if k != "tag"}
     out["tag"] = ctl["tag"]
     out.update({"sub_" + k: np.asarray(v) for k, v in sub.items()})
@@ -440,8 +484,17 @@ def generate(*, track_name: str, laps: int, mode: str, render: bool, ppm: float,
         X_all, Y_all, psi_all = _log_pose(sim, mode, ppm, origin, heading0)
         ox = oy = 0
 
+    X_true_all, Y_true_all, psi_true_all = X_all.copy(), Y_all.copy(), psi_all.copy()
     if rot_bias and mode == "rotating":
+        # The tracker over-rotates: heading increments are (1 + bias) times the true ones, and the
+        # position is integrated from those biased headings (a real integrated tracker drifts in
+        # position, not only in heading). Each step moves the true distance along the biased heading.
         psi_all = HALF_PI + (1.0 + rot_bias) * (sim["heading"] - heading0)
+        ds = np.hypot(np.diff(X_all), np.diff(Y_all))
+        step_x = ds * np.cos(psi_all[1:])
+        step_y = ds * np.sin(psi_all[1:])
+        X_all = np.concatenate([[X_all[0]], X_all[0] + np.cumsum(step_x)])
+        Y_all = np.concatenate([[Y_all[0]], Y_all[0] + np.cumsum(step_y)])
 
     on_road_all = np.abs(sim["lat"]) <= track.width / 2.0
     X = X_all[keep]
@@ -554,7 +607,8 @@ def generate(*, track_name: str, laps: int, mode: str, render: bool, ppm: float,
         logger.close("laps")
 
     truth = _truth_dict(sim, track, track_name, laps, mode, ppm_true, seed, protocol, pads,
-                        rot_bias, frame_t, keep, X_all[keep], Y_all[keep], psi_all[keep], on_road)
+                        rot_bias, frame_t, keep, X_true_all[keep], Y_true_all[keep], psi_true_all[keep],
+                        on_road)
     truth["marks_delayed_s"] = marks_abs
     truth["marks_true_s"] = marks_true
     truth["n_frames"] = int(len(frame_t))
@@ -592,3 +646,138 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# ------------------------------------------------------- hand-built known response
+HB_DT = 0.05
+HB_VMAX = 30.0
+HB_ACCEL = 10.0
+HB_DRAG = 0.04
+HB_YAW = 2.2
+HB_DRIFT_MULT = 1.5
+HB_BOOST_VMAX = 40.0
+HB_BOOST_ACCEL = 25.0
+HB_BOOST_DURATION = 1.5
+
+
+def handbuilt_truth() -> dict:
+    """Closed-form truth for the hand-built log: launch time to 0.9 vmax from the sim's own ODE
+    dv/dt = accel - drag v (capped at vmax), and the boost and drift ratios."""
+    v, t, dt = 0.0, 0.0, 1e-4
+    target = 0.9 * HB_VMAX
+    while v < target and t < 20.0:
+        v = min(HB_VMAX, v + (HB_ACCEL - HB_DRAG * v) * dt)
+        t += dt
+    return {"accel_mps2": HB_ACCEL, "drag_per_s": HB_DRAG, "vmax_mps": HB_VMAX,
+            "t_0_to_0p9vmax_s": t, "yaw_max_rad_s": HB_YAW, "drift_yaw_ratio": HB_DRIFT_MULT,
+            "boost_plateau_ratio": HB_BOOST_VMAX / HB_VMAX, "boost_duration_s": HB_BOOST_DURATION}
+
+
+def handbuilt_direct(out_dir, *, ppm: float = 3.0, boosts: int = 3, drift_arcs: int = 6,
+                     grip_arcs: int = 6) -> dict:
+    """Direct rotating log with a KNOWN response, for the estimators the synthetic protocol does
+    not exercise cleanly (boost, drift yaw ratio, launch to 0.9 vmax). Timeline: Up-only launch
+    to vmax, plateaus, boost presses on the plateau (speed 40 for 1.5 s), full-steer grip arcs
+    (yaw 2.2 rad/s) and full-steer drift arcs (yaw 1.5 x 2.2). Deterministic: no randomness.
+    Writes frames.csv, events.csv, meta.json and truth.json like generate()."""
+    timeline = []      # (duration_s, keys, omega_rad_s, kind)
+    timeline.append((4.0, {"up"}, 0.0, "launch"))
+    for k in range(boosts):
+        timeline.append((2.5, {"up"}, 0.0, "plateau"))
+        timeline.append((1.5, {"up"}, 0.0, "boost"))
+    for k in range(max(grip_arcs, drift_arcs)):
+        if k < grip_arcs:
+            timeline.append((1.5, {"up", "left"}, HB_YAW, "grip_arc"))
+            timeline.append((0.5, {"up"}, 0.0, "plateau"))
+        if k < drift_arcs:
+            timeline.append((1.5, {"up", "left", "drift"}, HB_YAW * HB_DRIFT_MULT, "drift_arc"))
+            timeline.append((0.5, {"up"}, 0.0, "plateau"))
+    timeline.append((2.5, {"up"}, 0.0, "plateau"))
+
+    out_dir = Path(out_dir)
+    rec = RecordConfig(minimap_mode="rotating", hz=1.0 / HB_DT)
+    perc = PerceptionConfig(hsv_road_lo=(0.0, 0.0, 0.25), hsv_road_hi=(360.0, 0.2, 0.8),
+                            kart_px=(80.0, 80.0), px_per_m=float(ppm), kart_heading_rad=HALF_PI)
+    meta = build_meta(rec=rec, perc=perc, cfg={}, keymap=dict(DEFAULT_KEYMAP), map_name="handbuilt",
+                      laps=None, note="SYNTHETIC hand-built known response, not a recording",
+                      debug_frames=0, argv=sys.argv)
+    meta["format"] = RECORD_FORMAT
+    meta["synthetic"] = {"generator": "kartbot.calib.synth.handbuilt_direct", "mode": "rotating",
+                         "render": False, "seed": None, "ppm_true": float(ppm)}
+    logger = RecordLogger(out_dir, meta, debug_frames=0)
+
+    t_end_total = sum(seg[0] for seg in timeline)
+    n = int(round(t_end_total / HB_DT)) + 1
+    x = y = 0.0
+    psi = HALF_PI
+    v = 0.0
+    prev_keys = set()
+    marks = [0.0]
+    boost_pressed_t = []
+    trace = {"t": [], "x": [], "y": [], "psi": [], "v": [], "kind": []}
+    t_now = 0.0
+    frames_rows = []
+    events_out = []
+    for dur, keys, omega, kind in timeline:
+        steps = int(round(dur / HB_DT))
+        for j in range(steps):
+            boosting = kind == "boost"
+            if kind == "launch":
+                v = min(HB_VMAX, v + (HB_ACCEL - HB_DRAG * v) * HB_DT)
+            elif boosting:
+                if j == 0:
+                    boost_pressed_t.append(t_now)
+                # boost phase: speed goes to 40 and stays for the boost duration (then clamps back)
+                v = min(HB_BOOST_VMAX if (t_now - boost_pressed_t[-1]) < HB_BOOST_DURATION else HB_VMAX,
+                        v + HB_BOOST_ACCEL * HB_DT)
+            else:
+                v = HB_VMAX
+            vpx = v * ppm
+            k_now = set(keys)
+            if kind == "boost" and j == 0:
+                k_now.add("boost")
+            frames_rows.append({"t": t_now, "v": vpx, "x": x, "y": y, "psi": psi, "keys": k_now})
+            # pose update (rotation first, then translation along the heading)
+            psi_next = psi + omega * HB_DT
+            x += vpx * math.cos(psi) * HB_DT
+            y += vpx * math.sin(psi) * HB_DT
+            psi = psi_next
+            t_now += HB_DT
+
+    # frames: one row per control step (the state at its start)
+    rows = []
+    for i, fr in enumerate(frames_rows):
+        keys_now = fr["keys"]
+        row = {
+            "frame": i, "t": round(fr["t"], 4), "dt": HB_DT if i == 0 else round(HB_DT, 4),
+            "grab_ms": 0.0, "proc_ms": 0.0, "dup": 0, "on_road": 1, "road_frac": 0.5,
+            "conf": 1.0, "valid": 1, "kf": i // KF_EVERY,
+            "x_px": fr["x"], "y_px": fr["y"], "psi_rad": fr["psi"], "u_px": float("nan"),
+            "v_px": float("nan"), "width_px": 14.0 * ppm, "lat_px": 0.0,
+            "k_up": int("up" in keys_now), "k_down": 0, "k_left": int("left" in keys_now),
+            "k_right": 0, "k_drift": int("drift" in keys_now),
+            "k_boost": int("boost" in keys_now),
+        }
+        rows.append(row)
+        if i == 0:
+            events_out.append((0.0, "mark", "lap", ""))
+    for i, row in enumerate(rows):
+        logger.log_frame(row)
+    for t0, kind, name, op in events_out:
+        logger.log_event(t0, kind, name, op)
+    # key events at changes of the key set (for the events log and the reader)
+    prev = set()
+    for fr in frames_rows:
+        for key in sorted(fr["keys"] - prev):
+            logger.log_event(round(fr["t"], 4), "key", key, "down")
+        for key in sorted(prev - fr["keys"]):
+            logger.log_event(round(fr["t"], 4), "key", key, "up")
+        prev = fr["keys"]
+    logger.log_event(round(t_now, 4), "stop", "source_end", "")
+    logger.close("source_end")
+    truth = handbuilt_truth()
+    truth.update({"format": "kartbot-synth-truth/1", "synthetic": True, "hand_built": True,
+                  "ppm_true": float(ppm), "boost_presses_s": boost_pressed_t,
+                  "n_frames": len(rows)})
+    (out_dir / "truth.json").write_text(json.dumps(truth, indent=1) + "\n", encoding="utf-8")
+    return truth

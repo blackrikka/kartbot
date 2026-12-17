@@ -481,6 +481,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", default=RUNS_DIR)
     p.set_defaults(func=cmd_record)
 
+    # dispatched in main() before parsing: `fit` forwards its own arguments to kartbot.calib.fit
+    sub.add_parser("fit", help="offline: calibration report from record logs (numbers only)")
+
     p = sub.add_parser("replay", help="offline: replay PNG frames through the same loop")
     p.add_argument("source", help="a directory of PNG frames, or a session dir (uses raw/)")
     p.add_argument("--config", required=True)
@@ -495,6 +498,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "fit":
+        from kartbot.calib.fit import main as fit_main
+        try:
+            return int(fit_main(argv[1:]))
+        except KeyboardInterrupt:
+            print("interrupted")
+            return 130
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))

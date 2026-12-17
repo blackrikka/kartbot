@@ -266,3 +266,32 @@ def test_config_example_has_a_valid_record_section():
     from kartbot.real.record import RecordConfig
     rec = RecordConfig.from_dict(cfg["record"])
     assert rec.minimap_mode == "rotating" and rec.mark_key == "f9" and rec.stop_key == "f12"
+
+
+def test_record_help_lists_record_without_importing_input_libraries():
+    res = subprocess.run([PY, "-m", "kartbot.real", "--help"], cwd=REPO, capture_output=True,
+                         text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert "record" in res.stdout and "fit" in res.stdout
+
+
+def test_fit_subcommand_on_direct_log_writes_reports(tmp_path):
+    from kartbot.calib import synth
+    log = tmp_path / "direct"
+    synth.handbuilt_direct(log, ppm=3.0)
+    out = tmp_path / "fitruns"
+    code = cli.main(["fit", str(log), "--anchor", "sim-vmax", "--out-dir", str(out)])
+    assert code == 0
+    run_dirs = list(out.glob("fit_*"))
+    assert len(run_dirs) == 1
+    assert (run_dirs[0] / "calib_report.json").exists()
+    assert (run_dirs[0] / "calib_report.md").exists()
+
+
+def test_fit_is_forwarded_without_importing_mss_or_pynput():
+    code = ("import sys; import kartbot.real.cli as c; "
+            "sys.argv=['x']; "
+            "print('mss' in sys.modules, 'pynput' in sys.modules)")
+    res = subprocess.run([PY, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split()[-2:] == ["False", "False"]

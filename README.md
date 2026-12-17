@@ -436,6 +436,125 @@ about 10 `raw/` PNGs with their `overlay/` PNGs, the calibration overlay, the co
   The manual route is to set `capture.monitor`, `perception.hsv_road_lo/hi`, `kart_px`,
   `px_per_m` and `keys.keymap` by hand, then check with `dryrun` and `replay`.
 
+## Record mode: you drive, we calibrate (UNTESTED against the real game)
+
+> **ToS WARNING.** Automating or observing online KartRider play likely violates the
+> publisher's terms of service and can get accounts banned. Offline / time-trial only, at your
+> own risk. This feature is UNTESTED against the real game: the test suite uses synthetic logs.
+
+**Record mode sends NO keys.** It has no key backend, no `KeyController` and no `pynput`
+listener that injects anything. It reads the minimap from the screen and notes when YOU press
+keys. It never reads game memory, never touches the game process, and never randomises input.
+
+**Which keys are observed:** only the game keys you configured (`up`, `down`, `left`, `right`,
+`drift`, `boost`), plus F9 (lap mark) and F12 (stop), and only while recording. Each key is
+stored as a role name (`k_up`, `k_left`, ...) in `frames.csv`. No other key is read.
+
+### Install
+
+```
+pip install -e ".[real]"
+```
+
+`fit` needs only numpy. It does not need `mss` or `pynput`, and it runs on Linux.
+
+### Choose the minimap mode (rotating or static)
+
+Take two screenshots of the minimap in a corner of the screen and look at them. If the map
+turns with the kart, use **rotating**. If the map stays put and only the kart icon moves, use
+**static**. Then run `calibrate` with `--minimap-mode rotating` (default) or
+`--minimap-mode static --icon u,v`. Static mode is the robust path. Rotating mode is
+LOW-TRUST (see the unverified list below).
+
+### The protocol
+
+1. Start the game in time-trial, offline, on the village map.
+2. Hold Up on the first straight until your speed plateaus (at least 2 s steady).
+3. Do one or two clean laps. Take the corners at full steer. Drift a few times.
+4. Press F9 each time you cross the start line. F12 stops.
+5. Optionally note your official lap times and pass them to `fit --official-times`.
+
+### Record
+
+```
+python -m kartbot.real record --config kartbot/real/my_config.json --laps 2 --note "village, 2 laps"
+```
+
+A countdown runs first. Logging starts after it. With `--laps N` it stops 2 s after the
+(N+1)-th F9 mark; F12 or `--max-seconds` also stop it. Output goes to
+`runs/record_<UTC>/`: `meta.json`, `frames.csv`, `events.csv`. A `debug/` folder holds a few downscaled PNGs only if you pass `--debug-frames N`.
+
+**What to send back:** `meta.json`, `frames.csv`, `events.csv`. Do not send screenshots unless
+you choose to. Do not send `debug/` unless you want to.
+
+### Fit
+
+```
+python -m kartbot.real fit runs/record_<UTC> --anchor sim-vmax --official-times 36.5,36.2
+```
+
+`fit` writes `runs/fit_<UTC>/calib_report.json` and `calib_report.md`. Options:
+`--write-track NAME` (calibrated track copy, refused if it would overwrite the source or an
+existing file without `--force`), `--install` (copies it into `kartbot/maps` only when the name
+is new), `--write-override` (writes `params_override.json` with OK fields only), `--width-m`,
+`--key-lag-s`. `fit` never falls back to the config `px_per_m`.
+
+### What each status means
+
+| status | meaning |
+|---|---|
+| `ok` | identified, with a CI and a sample count |
+| `not_identifiable` | the log does not contain what is needed (for example, no plateau) |
+| `needs_anchor` | a metre quantity with no anchor chosen |
+| `px_only_not_road_width` | a pixel width that is not the road width |
+
+### Identifiability (short)
+
+| quantity | needs |
+|---|---|
+| lap times | F9 marks (or `--official-times`) |
+| lap length | a loop that closes within 5 percent, and an anchor |
+| top speed | a steady plateau of at least 2 s, and an anchor |
+| launch acceleration | a clean Up-only launch from standstill |
+| max yaw rate | rotating mode with a confident yaw CI; refused in static mode |
+| drift and boost | full-steer drifts and boost presses in the log; otherwise not_identifiable |
+
+### The anchor
+
+The absolute metre is not visible on screen. By default (`--anchor sim-vmax`), the sim's
+30 m/s top speed is matched to your measured top speed. The other anchors are
+`speedometer:KMH` (km/h reading, about 5 percent error assumed) and `lap-length:M` (a known
+racing-line length, about 2 percent systematic). Every metre value is tied to the chosen
+anchor and reports it.
+
+### Troubleshooting
+
+- No key events: run the terminal with the same privilege as the game, and check the keymap in
+  the config.
+- Low confidence (`conf` low): the HSV range is wrong, or the minimap is semi-transparent.
+- Large closure error: the rotating/static choice is probably wrong.
+- No plateau found: hold Up longer on the straight.
+- Loop below 15 Hz: raise `ego_downsample` to 3.
+
+### UNVERIFIED (the list to test first)
+
+- Everything is UNVERIFIED against the real game. Synthetic logs only in the test suite.
+- Rotating-minimap registration on synthetic renders had about 11 percent path error (one
+  oval lap, rms over path length). Rotating mode results are therefore LOW-TRUST until verified
+  on real screenshots.
+- Static mode (icon centroid) is the robust path. Yaw and drift quantities from static logs are
+  refused unless their confidence interval is narrow.
+- The 5 percent loop-closure refusal is the safety net against a wrong rotating/static choice or
+  a bad screenshot geometry.
+- The absolute metre is not visible on screen. It comes only from the anchor you chose; the
+  default (sim-vmax) matches the sim's 30 m/s top speed to your measured top speed.
+- Road width is ASSUMED (14 m). The minimap stroke width is not the road width.
+- F9 timing by hand is +-0.1 to 0.3 s. Use `--official-times` for exact lap times.
+- Key-to-motion lag is estimated from the yaw response; the game's input latency is not measured.
+- Drift quantities (yaw ratio, slip, speed change) are empirical; drift slip is not calibrated.
+- The sim's 1:02.15 lap is not comparable with the 1:31.97 leaderboard time until simcheck runs
+  with a calibrated track and override; even then it is a model estimate.
+
 ## Layout
 
 ```
